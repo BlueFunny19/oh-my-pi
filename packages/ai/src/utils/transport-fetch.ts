@@ -1,4 +1,4 @@
-import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { resolveCatalogPolicy, resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { stencilCloudTunnelUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
@@ -39,6 +39,8 @@ function lazyTunnelFetch(direct: FetchImpl, target: TunnelFetchModule.TunnelFetc
  * streams through, or Stencil Cloud for a provider whose catalog rule marks one; else none.
  */
 function deltaTunnelUrl(model: Model<Api>): string | undefined {
+	// The tunnel opens a different endpoint even for a POST to the approved Responses URL.
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) return undefined;
 	if (model.transport === "pi-native") return piNativeTunnelUrl(model);
 	return resolveCatalogPolicy(model).supportsDeltaTunnel === true ? stencilCloudTunnelUrl(model.baseUrl) : undefined;
 }

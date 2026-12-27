@@ -16,6 +16,7 @@
  * instead of being dropped (see below).
  */
 import { type FluentType, type Type, type } from "@oh-my-pi/omptype";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	type ApiKeyCredential,
 	type AuthCredential,
@@ -80,6 +81,10 @@ export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"refreshExpires?": "number",
 	"scope?": "string",
 	"kiroClientId?": "string",
+	"clientId?": "string",
+	"issuer?": "string",
+	"subject?": "string",
+	"idToken?": "string",
 	"kiroClientSecret?": "string",
 	"kiroOidcRegion?": "string",
 	"kiroProfileArn?": "string",
@@ -106,6 +111,10 @@ export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = ty
 	"refreshExpires?": "number",
 	"scope?": "string",
 	"kiroClientId?": "string",
+	"clientId?": "string",
+	"issuer?": "string",
+	"subject?": "string",
+	"idToken?": "string",
 	// Redacted by `redactCredentialForWire`; a snapshot carrying it is rejected.
 	"kiroClientSecret?": "undefined",
 	"kiroOidcRegion?": "string",
@@ -442,7 +451,13 @@ export const usageStaleResponseSchema: FluentType<UsageStaleResponse> = type({
 
 export const credentialUploadRequestSchema: FluentType<CredentialUploadRequest> = type({
 	"+": "reject",
-	provider: type("string").atLeastLength(1),
+	provider: type("string")
+		.atLeastLength(1)
+		.narrow(
+			(value, ctx) =>
+				!authPolicyFor(value)?.deviceBound ||
+				ctx.mustBe("a provider whose credentials can be shared with an auth broker"),
+		),
 	credential: writableAuthCredentialSchema,
 });
 

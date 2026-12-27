@@ -1,5 +1,5 @@
 import { summarizeHtmlErrorBody } from "@oh-my-pi/pi-ai/error";
-import { decodeJwtPayload, jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/engine/common";
+import { decodeJwtPayload, jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/jwt";
 import { getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { STENCIL_SPOTLIGHT_MODELS, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { CLIENT_IDENTITY, isRecord, logger, USER_AGENT, withFileLock } from "@oh-my-pi/pi-utils";

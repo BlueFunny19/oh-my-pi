@@ -1,3 +1,4 @@
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { normalizeStencilCloudOrigin, STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import type { AuthCredentialStore } from "./store";
 import type { AuthCredential, OAuthCredential } from "./types";
@@ -414,6 +415,7 @@ export class UsageCache {
 		this.#epoch += 1;
 		const expired = Date.now() - 1;
 		for (const entry of this.#pool.entries(provider)) {
+			if (authPolicyFor(provider)?.responsesBearerBaseUrl) continue;
 			if (entry.credential.type !== "oauth") continue;
 			const cacheKey = this.reportKey(oauthUsageRequest(provider, entry.credential, baseUrl));
 			const cached = this.getStale<UsageReport | null>(cacheKey);
@@ -439,6 +441,7 @@ export class UsageCache {
 		if (!this.deletePrefix(`failure:${this.#reportPrefix(provider)}`)) {
 			const keys = new Set(this.#usageReportCacheKeysByProvider.get(provider));
 			for (const entry of this.#pool.entries(provider)) {
+				if (authPolicyFor(provider)?.responsesBearerBaseUrl) continue;
 				keys.add(this.reportKey(usageRequest(provider, buildUsageCredential(entry.credential), baseUrl)));
 			}
 			for (const key of keys) this.set(this.failureKey(key), { value: null, expiresAt: 0 });
@@ -461,6 +464,7 @@ export class UsageCache {
 		if (this.deletePrefix(prefix)) return;
 		const cacheKeys = new Set(this.#usageReportCacheKeysByProvider.get(provider));
 		for (const entry of this.#pool.entries(provider)) {
+			if (authPolicyFor(provider)?.responsesBearerBaseUrl) continue;
 			cacheKeys.add(
 				this.reportKey({
 					provider,

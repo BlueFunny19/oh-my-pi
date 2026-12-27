@@ -637,6 +637,18 @@ export interface CompiledAuthProvider {
 	orgScopedIdentity?: boolean;
 	/** Fixed lifetime of an OAuth grant, counted from the interactive login; refreshing never extends it. */
 	grantTtlMs?: number;
+	/** Provider hook managing the profile's selected registration and fenced account mutations. */
+	registrationHook?: string;
+	/** Never use runtime, configured, environment, or stored API keys for this provider. */
+	noKeyFallback?: boolean;
+	/** Fixed Responses destination for a direct-use OAuth bearer; redirects are forbidden. */
+	responsesBearerBaseUrl?: string;
+	/** Do not rotate between credentials after a request failure. */
+	noRotation?: boolean;
+	/** Remove credential rows rather than retaining disabled grants. */
+	eraseOnRemoval?: boolean;
+	/** Identify OAuth grants by issuer, subject, and dynamic client registration. */
+	oauthIdentity?: "oidc-registration";
 	/** Environment variables carrying this provider's own OAuth bearer, excluding borrowed API-key aliases. */
 	oauthTokenEnv?: string[];
 	/** APIs whose provider transport resolves credentials without a stored account. */

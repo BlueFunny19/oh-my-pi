@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
-import { writeFileAtomically } from "../utils/atomic-file";
+import { writeFileAtomically } from "@oh-my-pi/pi-utils/atomic-file";
 import { type HindsightClientApi, HindsightError, type OperationStatusResponse, type RetainResponse } from "./client";
 
 const OPERATIONS_FILE = "operations.json";

@@ -341,6 +341,8 @@ export type OAuthRefreshReason = "auth-recovery" | "usage-probe";
 
 /** Configuration supplied when constructing credential storage. */
 export type AuthStorageOptions = {
+	/** Directory owning registration metadata and account-mutation locks. */
+	agentDir?: string;
 	usageProviderResolver?: (provider: Provider) => UsageProvider | undefined;
 	rankingStrategyResolver?: (provider: Provider) => CredentialRankingStrategy | undefined;
 	accountPolicies?: AuthAccountPolicies;
@@ -625,6 +627,8 @@ export interface OAuthAccessFailure {
  * key usage on it.
  */
 export interface OAuthAccountIdentity {
+	/** Hash of the stable OIDC registration identity, when applicable. */
+	registrationHash?: string;
 	accountId?: string;
 	email?: string;
 	projectId?: string;
@@ -647,6 +651,8 @@ export type OAuthAccessResolution = ({ ok: true; apiKey: string } & OAuthAccess)
  * selector accepted by {@link AuthStorage.oauth.accessById}.
  */
 export interface OAuthAccountSummary {
+	/** Whether this account actually has session affinity, rather than being the profile default. */
+	pinned?: boolean;
 	position: number;
 	credentialId: number;
 	accountId?: string;
@@ -759,6 +765,10 @@ export interface ResetCreditAccountStatus extends UsageResetCredits {
 
 /** Env-var leg handling for {@link KeysApi.source}. */
 export interface AuthSourceOptions {
+	/** Resolve registration-bound credentials as of this session's selected account. */
+	sessionId?: string;
+	/** Evaluate a destination's saved binding without installing or migrating it. */
+	prospectiveRegistration?: { hash?: string; allowedIdentityKeys?: readonly string[] };
 	/**
 	 * `"dedicated"` (default): only the provider's own env var counts (xai-oauth: XAI_OAUTH_TOKEN only).
 	 * `"aliases"`: also accept cross-provider aliases (`getEnvApiKey(provider)`, e.g. xai-oauth borrowing XAI_API_KEY).
@@ -869,6 +879,8 @@ export type RotateCredentialOptions = {
  */
 export interface CredentialRotation {
 	switched: boolean;
+	/** Do not retry this request through fallback credential resolution. */
+	declineRetry?: true;
 	afterSiblingWait?: boolean;
 	/** Explanation when a restricted pool is blocked and includes an OAuth organization rejection. */
 	poolUnavailableReason?: string;
@@ -1332,6 +1344,14 @@ export interface OAuthApi {
  */
 export type SessionRestrictionLease = symbol;
 
+/** A stored credential or a durable registration restored from a transcript. */
+export type SessionPinTarget = number | { registrationHash: string; restoredAtMs: number };
+
+/** Restore an ordinary automatic affinity at its original last-use time. */
+export interface SessionPinOptions {
+	restoredAtMs?: number;
+}
+
 /** Session credential affinity operations. */
 export interface SessionsApi {
 	/**
@@ -1346,8 +1366,12 @@ export interface SessionsApi {
 	 * persisted session, backdated to its last use, so it keeps the provider's
 	 * warm-window semantics: a resume inside the prompt-cache TTL reuses the
 	 * account, a stale resume re-ranks.
+	 * A registration hash instead restores the exact saved registration, even
+	 * when it is unavailable. In that case no other account can serve the session.
 	 */
-	pin(provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }): boolean;
+	pin(provider: string, sessionId: string, target: SessionPinTarget, options?: SessionPinOptions): boolean;
+	/** Read the mandatory registration binding, including a disconnected registration. */
+	registrationHash(provider: string, sessionId: string): string | undefined;
 	/**
 	 * Copy stored credential affinities from one live session to another.
 	 *

@@ -115,7 +115,8 @@ import {
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { resolveCatalogPolicy, resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { canCacheMidTurnSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { requiresNativeTools, requiresToolFreeHistoryForToolOptOut } from "@oh-my-pi/pi-catalog/compat/tools";
@@ -508,7 +509,7 @@ import {
 } from "./codex-auto-reset";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
-import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
+import { captureRegistrationPins, recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
 import type { SentImages } from "./sent-images";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
@@ -4228,7 +4229,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (cfgDisabledProviders.get(this.settings).includes(target.provider)) {
 			return `provider "${target.provider}" is disabled`;
 		}
-		if (!this.#modelRegistry.hasConfiguredAuth(target)) return `no API key for ${target.provider}/${target.id}`;
+		if (!this.#modelRegistry.hasConfiguredAuth(target, this.sessionId))
+			return `no API key for ${target.provider}/${target.id}`;
 		return { target, thinkingLevel: resolved.thinkingLevel };
 	}
 
@@ -9400,13 +9402,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#providerSessionState.clear();
 	}
 
+	#nextProviderSessionId(): string {
+		const sid = Bun.randomUUIDv7();
+		const auth = this.#modelRegistry.authStorage;
+		seedCredentialPins(auth, this.sessionManager, sid, { registrationOnly: true });
+		// Keep a mandatory binding even if no assistant turn recorded its hash yet.
+		auth.sessions.inherit(
+			this.sessionId,
+			sid,
+			provider => authPolicyFor(provider)?.oauthIdentity === "oidc-registration",
+		);
+		return sid;
+	}
+
 	freshSession(): FreshSessionResult | undefined {
 		if (this.isStreaming) return undefined;
 		const previousSessionId = this.sessionId;
+		const nextSessionId = this.#nextProviderSessionId();
 		const closedProviderSessions = this.#providerSessionState.size;
 		this.#closeAllProviderSessions("fresh session");
 		this.#maintenance.cancelSpeculation();
-		this.#freshProviderSessionId = Bun.randomUUIDv7();
+		this.#freshProviderSessionId = nextSessionId;
 		this.#syncAgentSessionId();
 		this.#memory.rekeyForCurrentSessionId();
 		this.#restartHeads();
@@ -9446,6 +9462,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// after the boundary and re-enter the supposedly empty context. The
 		// sibling boundary op (branchFromBtw) guards on the same predicates.
 		if (this.isStreaming || this.isBashRunning || this.isEvalRunning) return undefined;
+		const nextSessionId = this.#nextProviderSessionId();
 		const droppedCount = this.agent.state.messages.length;
 
 		// Tear down the same per-turn runtime state that newSession() resets across
@@ -9496,7 +9513,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// history server-side starts a brand-new exchange rather than resuming the
 		// context we just dropped (mirrors freshSession()).
 		this.#closeAllProviderSessions("reset context");
-		this.#freshProviderSessionId = Bun.randomUUIDv7();
+		this.#freshProviderSessionId = nextSessionId;
 		this.#syncAgentSessionId();
 		this.#memory.rekeyForCurrentSessionId();
 		this.#restartHeads();
@@ -16383,6 +16400,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.getAvailableModels(roleLookup);
 	}
 
+	/** Resolve model availability against a destination without switching the live session. */
+	async getAvailableModelsForDestination(destination: string | null | undefined): Promise<Model[]> {
+		if (destination === undefined) return this.getAvailableModels();
+		if (destination === null) {
+			return this.#models.getAvailableModels(
+				undefined,
+				this.#providerSessionId ?? null,
+				new Map(),
+				this.#accountPoolScope?.prospectivePools(),
+			);
+		}
+		const currentFile = this.sessionManager.getSessionFile();
+		if (currentFile && path.resolve(currentFile) === path.resolve(destination)) return this.getAvailableModels();
+		const target = await SessionManager.open(destination, undefined, this.sessionManager.getStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		try {
+			const sessionId = this.#providerSessionId ?? target.getSessionId();
+			const hashes = new Map<string, string>();
+			for (const [provider, pin] of target.getCredentialPins()) {
+				if (authPolicyFor(provider)?.oauthIdentity === "oidc-registration") hashes.set(provider, pin.hash);
+			}
+			return this.#models.getAvailableModels(
+				undefined,
+				sessionId,
+				hashes,
+				this.#accountPoolScope?.prospectivePools(),
+			);
+		} finally {
+			await target.close();
+		}
+	}
+
 	/**
 	 * Put this session on a model preset, with role edits of its own or none, and record it in the
 	 * session file, so a resume restores it.
@@ -18231,9 +18282,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.switchSession(sessionPath, options));
 		if (queued) return queued;
 		const explicitModel = options?.model;
-		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
-			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
-		}
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const switchingToDifferentSession = previousSessionFile
@@ -18250,6 +18298,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (result?.cancel) {
 				return false;
 			}
+		}
+		// Ordinary providers have destination-independent auth. Refuse before
+		// disconnecting the outgoing turn; registration-bound providers are
+		// checked only after the target's pins have been restored.
+		if (
+			explicitModel &&
+			resolveResponsesBearerBaseUrl(explicitModel.provider) === undefined &&
+			!this.#modelRegistry.hasConfiguredAuth(explicitModel)
+		) {
+			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
 		}
 
 		this.#disconnectFromAgent();
@@ -18377,6 +18435,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.clearTaskSiblingCandidate();
 			}
 			this.#syncAgentSessionId(undefined, false);
+			if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel, this.agent.sessionId)) {
+				throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
+			}
 			this.#memory.rekeyForCurrentSessionId();
 
 			// Judged on the target's settings: its project decides how its transcript opens.
@@ -18485,7 +18546,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Saved selectors may carry a thinking suffix; compare resolved models.
 				const savedModel =
 					targetModelStrings.length > 0
-						? resolveSessionModelSelector(this.#modelRegistry, targetModelStrings[0])?.model
+						? resolveSessionModelSelector(this.#modelRegistry, targetModelStrings[0], this.agent.sessionId)?.model
 						: undefined;
 				if (explicitModel && !routedModelsAreEqual(savedModel, targetModel)) {
 					this.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel));
@@ -18721,7 +18782,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #resolveSessionModel(selectors: readonly string[]): Promise<Model | undefined> {
 		const resolve = (): Model | undefined => {
 			for (const selector of selectors) {
-				const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
+				const restored = resolveSessionModelSelector(this.#modelRegistry, selector, this.agent.sessionId);
 				if (restored) return restored.model;
 			}
 			return undefined;
@@ -18875,6 +18936,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						origin,
 						copyArtifacts: options.copyArtifacts,
 						skipArtifacts,
+						registrationPins: captureRegistrationPins(this.#modelRegistry.authStorage, this.sessionId),
 						subagentTree,
 					});
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
@@ -19012,7 +19074,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
-				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
+				this.sessionManager.createBranchedSession(leafId, {
+					trigger: "btw",
+					subagentTree: { cost: 0 },
+					registrationPins: captureRegistrationPins(this.#modelRegistry.authStorage, this.sessionId),
+				});
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();

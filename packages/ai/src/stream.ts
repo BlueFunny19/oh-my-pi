@@ -19,6 +19,7 @@ import {
 	withoutUnverifiedThinking,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { resolveSamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { $env, logger } from "@oh-my-pi/pi-utils";
@@ -586,6 +587,18 @@ function prepareProviderRequest(model: Model<Api>, options: StreamOptions): Prep
 	return definition?.prepareRequest?.(requestModel, options) ?? { model: requestModel, options };
 }
 
+function requiresDirectResponses(model: Model<Api>): boolean {
+	const baseUrl = resolveResponsesBearerBaseUrl(model);
+	if (baseUrl === undefined) return false;
+	if (model.api !== "openai-responses" || model.transport !== undefined) {
+		throw new AIError.ConfigurationError(`${model.provider} credentials require direct OpenAI Responses transport`);
+	}
+	if (model.baseUrl.replace(/\/+$/, "") !== baseUrl) {
+		throw new AIError.ConfigurationError(`${model.provider} requests require ${baseUrl}`);
+	}
+	return true;
+}
+
 function streamDispatch<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
@@ -594,11 +607,19 @@ function streamDispatch<TApi extends Api>(
 ): AssistantMessageEventStream {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
 	assertProviderEnabled(model.provider);
+	const directResponses = requiresDirectResponses(model);
 	const requestOptions = withSupportedSamplingParams(
 		model,
 		withTransportFetch(model, (options || {}) as StreamOptions),
 	) as OptionsForApi<TApi>;
 	assertExplicitOpenAIResponsesPromptCacheSupport(model, requestOptions);
+	if (directResponses) {
+		return streamOpenAIResponses(
+			model as Model<"openai-responses">,
+			context,
+			requestOptions as OptionsForApi<"openai-responses">,
+		);
+	}
 
 	// A provider hook owns every request to the provider, ahead of api-level dispatch.
 	const hooks = getProviderHooks(model.provider);
@@ -952,6 +973,7 @@ function streamSimpleRequest<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	requiresDirectResponses(model);
 	let requestOptions = withSupportedSamplingParams(
 		model,
 		withTransportFetch(model, (options || {}) as SimpleStreamOptions),
@@ -1148,6 +1170,10 @@ function streamSimpleDispatch<TApi extends Api>(
 	context: Context,
 	requestOptions: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	if (requiresDirectResponses(model)) {
+		const apiKey = typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : undefined;
+		return streamUnguarded(model, context, mapOptionsForApi(model, requestOptions, apiKey));
+	}
 	// Cursor's tool calls and results travel outside the request (see `streamUnguarded`).
 	if (model.api === "cursor-agent") return streamSimpleRoute(model, context, requestOptions);
 	// Some routes below heal reasoning without passing through `streamUnguarded`.

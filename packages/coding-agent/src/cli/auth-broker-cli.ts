@@ -644,7 +644,8 @@ function brokerAlreadyHas(
 		return (
 			entry.credential.type === "oauth" &&
 			(matchesReplacementCredential(provider, entry.credential, entry.identityKey, credential) ||
-				isSameOAuthAccount(entry.credential, credential))
+				(authPolicyFor(provider)?.oauthIdentity !== "oidc-registration" &&
+					isSameOAuthAccount(entry.credential, credential)))
 		);
 	});
 }

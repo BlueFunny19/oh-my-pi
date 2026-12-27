@@ -198,7 +198,10 @@ export class UsageService implements UsageApi {
 
 	/** Whether OAuth usage can be fetched via a provider or the store hook. */
 	canFetchOAuthUsage(provider: Provider): boolean {
-		return this.providerFor(provider) !== undefined || this.#deps.store.getUsageReport !== undefined;
+		return (
+			!authPolicyFor(provider)?.responsesBearerBaseUrl &&
+			(this.providerFor(provider) !== undefined || this.#deps.store.getUsageReport !== undefined)
+		);
 	}
 
 	/**
@@ -211,7 +214,9 @@ export class UsageService implements UsageApi {
 	 * no usage collection or probe ever calls it.
 	 */
 	providerFor(provider: Provider): UsageProvider | undefined {
-		if (providerPauseReason(provider) !== undefined) return undefined;
+		// Direct-use grants are bound to Responses, not generic usage adapters.
+		if (authPolicyFor(provider)?.responsesBearerBaseUrl || providerPauseReason(provider) !== undefined)
+			return undefined;
 		return (
 			this.#runtimeUsageProviderOverrides.get(provider)?.provider ??
 			this.#configuredUsageProviders.get(provider) ??
@@ -1020,8 +1025,8 @@ export class UsageService implements UsageApi {
 		credential: AuthCredential,
 		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
 	): Promise<UsageReport | null> {
-		// A paused provider is never probed, not even through the broker's per-credential hook.
-		if (providerPauseReason(provider) !== undefined) return null;
+		// A paused provider or a direct-only grant must never reach usage endpoints or broker hooks.
+		if (authPolicyFor(provider)?.responsesBearerBaseUrl || providerPauseReason(provider) !== undefined) return null;
 		if (this.#storeCoversUsage(provider, credential)) {
 			const deadline = AbortSignal.timeout(options?.timeoutMs ?? this.requestTimeoutMs);
 			try {
@@ -1059,7 +1064,7 @@ export class UsageService implements UsageApi {
 		credential: AuthCredential,
 		options?: KnownUsageOptions,
 	): Promise<UsageReport | null> {
-		if (providerPauseReason(provider) !== undefined) return null;
+		if (authPolicyFor(provider)?.responsesBearerBaseUrl || providerPauseReason(provider) !== undefined) return null;
 		let lastKnown: () => UsageReport | null;
 		let refresh: Promise<UsageReport | null>;
 		if (this.#storeCoversUsage(provider, credential)) {
@@ -1213,7 +1218,12 @@ export class UsageService implements UsageApi {
 		const nowMs = Date.now();
 		const derived: UsageReport[] = [];
 		for (const provider of this.#deps.pool.providers()) {
-			if ((only !== undefined && provider !== only) || reported.has(provider) || this.providerFor(provider))
+			if (
+				(only !== undefined && provider !== only) ||
+				reported.has(provider) ||
+				authPolicyFor(provider)?.responsesBearerBaseUrl ||
+				this.providerFor(provider)
+			)
 				continue;
 			const blocks = this.#deps.blocks.usageLimitBlocks(provider);
 			derived.push(...blockUsageReports(provider, this.#deps.pool.entries(provider), blocks, nowMs));
@@ -1244,9 +1254,11 @@ export class UsageService implements UsageApi {
 			const fetched = await raceSignal(shared, options?.signal, "usage fetch aborted");
 			if (fetched === null) options?.onStoreFetchFailed?.();
 			const reports =
-				fetched && options?.provider !== undefined
-					? fetched.filter(report => report.provider === options.provider)
-					: fetched;
+				fetched?.filter(
+					report =>
+						(options?.provider === undefined || report.provider === options.provider) &&
+						!authPolicyFor(report.provider)?.responsesBearerBaseUrl,
+				) ?? fetched;
 			if (reports) this.#deps.blocks.reconcileReports(reports);
 			// Logins the store lends rather than holds get a local probe beside the broker's reports.
 			const uncovered = this.#uncoveredUsageRequests(options);
