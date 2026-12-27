@@ -4,6 +4,11 @@ provider "openai-chatgpt" {
 	hosted-image #false
 	supports-websockets #false
 	responses-stateless-only #true
+	responses-codex-compat #true
+	supports-obfuscation-opt-out #false
+	// Only retry explicit decoding failures. Other 400s can be terminal subscription errors.
+	request-encodings "zstd"
+	request-encoding-rejection "[Uu]nsupported [Cc]ontent-[Ee]ncoding|[Ff]ailed to decompress|[Ii]nvalid zstd"
 	responses-omit-request-fields "prompt_cache_retention" "prompt_cache_options" "temperature"
 	responses-stable-effort #false
 	on-api "openai-responses" {

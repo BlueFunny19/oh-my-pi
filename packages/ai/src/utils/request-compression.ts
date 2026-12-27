@@ -1,12 +1,15 @@
 import { promisify } from "node:util";
 import type * as Zlib from "node:zlib";
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	type RequestBodyEncoding,
 	type RequestCompressionPolicy,
 	resolveRequestCompression,
 } from "@oh-my-pi/pi-catalog/compat/request-compression";
-import { $flag, logger } from "@oh-my-pi/pi-utils";
+import { $flag, isRecord, logger, tryParseJson } from "@oh-my-pi/pi-utils";
+import { registrationErrorCode } from "../error/registration";
 import type { FetchImpl, Model } from "../types";
+import { getShouldRetryFromHeaders } from "./retry-after";
 
 // Lazy loader: keeps node:zlib off CLI startup until a request body is actually gzip-compressed.
 let gzipFn: ((buf: Zlib.InputType, options?: Zlib.ZlibOptions) => Promise<Buffer>) | undefined;
@@ -114,10 +117,19 @@ function isJson(text: string): boolean {
 async function suspectEncodingRejection(
 	response: Response,
 	policy: RequestCompressionPolicy,
+	model: Model,
 ): Promise<RejectionSuspect | undefined> {
 	if (response.status !== 400 && response.status !== 403 && response.status !== 415) return undefined;
 	const body = await bodyText(response);
 	if (body === undefined) return undefined;
+	if (resolveResponsesBearerBaseUrl(model)) {
+		// Never replay a direct-use registration on a proxy refusal or a subscription
+		// error, even if the diagnostic also mentions a rejected encoding.
+		if (response.status === 403 || getShouldRetryFromHeaders(response.headers) === false) return undefined;
+		const payload = tryParseJson(body);
+		if (!isRecord(payload) || registrationErrorCode(model.provider, payload)) return undefined;
+		return policy.rejection?.test(body) ? "host" : undefined;
+	}
 	if (!isJson(body)) return "proxy";
 	if (response.status === 403) return undefined;
 	return (policy.rejection?.test(body) ?? true) ? "host" : undefined;
@@ -177,7 +189,7 @@ export function wrapFetchForRequestCompression(base: FetchImpl, model: Model): F
 			body: compressed,
 			headers: withContentEncoding(init?.headers, encoding),
 		});
-		const suspect = await suspectEncodingRejection(response, policy);
+		const suspect = await suspectEncodingRejection(response, policy, model);
 		if (!suspect) return response;
 		const refusal = `${origin} ${response.status}`;
 		if (suspect === "proxy" && encodingUnrelatedRefusals.has(refusal)) return response;

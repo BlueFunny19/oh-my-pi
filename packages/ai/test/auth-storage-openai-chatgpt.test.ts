@@ -4,6 +4,7 @@ import { scheduler } from "node:timers/promises";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { withOAuthAccess } from "../src/auth-retry";
 import type { OAuthSignOutResult } from "../src/auth/types";
+import { matchesUsageAccount } from "../src/auth/usage-report";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/auth-storage";
 import { ProviderHttpError } from "../src/error";
 import { withChatGPTAccountMutation } from "../src/registry/oauth/openai-chatgpt-state";
@@ -152,6 +153,72 @@ it("does not advertise subscription OAuth when an explicit provider key prevents
 	expect(await auth.oauth.accessAll(provider)).toMatchObject([{ ok: true, credentialId: id }]);
 	expect(await auth.oauth.accessById(provider, id)).toMatchObject({ ok: true, credentialId: id });
 	expect(await auth.keys.peek(provider)).toBe("oaiapp_first-access");
+});
+
+it("attributes observed quota to the signing registration only, without probing or restoring stale windows", async () => {
+	const { auth } = fixture;
+	await signIn(auth, mockOpenAI(), "oaiapp_first");
+	const first = auth.oauth.identity(provider)!;
+	const credentialId = auth.oauth.accounts(provider)[0]!.credentialId;
+	await signIn(auth, mockOpenAI(), "oaiapp_second", "2");
+	const second = auth.oauth.identity(provider)!;
+	const nextId = auth.oauth.accounts(provider).find(account => account.active)!.credentialId;
+	const reset = Math.floor(Date.now() / 1000) + 300;
+	const headers = {
+		"x-codex-primary-used-percent": "65",
+		"x-codex-primary-window-minutes": "300",
+		"x-codex-primary-reset-at": String(reset),
+		"x-codex-secondary-used-percent": "25",
+		"x-codex-secondary-window-minutes": "10080",
+		"x-codex-secondary-reset-after-seconds": "600",
+		"x-codex-plan-type": "plus",
+	};
+	expect(auth.usage.ingestHeaders(provider, headers)).toBe(false);
+	expect(auth.usage.ingestHeaders(provider, headers, { credentialId: -1 })).toBe(false);
+	expect(auth.usage.ingestHeaders(provider, headers, { credentialId, responseStatus: 200 })).toBe(true);
+	expect(
+		auth.usage.ingestHeaders(
+			provider,
+			{ "x-codex-primary-used-percent": "invalid" },
+			{
+				credentialId: nextId,
+			},
+		),
+	).toBe(false);
+	const reports = await auth.usage.reports({ provider });
+	expect(reports).toHaveLength(1);
+	const report = reports![0]!;
+	expect(matchesUsageAccount(report, first)).toBe(true);
+	expect(matchesUsageAccount(report, second)).toBe(false);
+	expect(report).toMatchObject({
+		provider,
+		metadata: { credentialId, planType: "plus" },
+		limits: [
+			{
+				id: `${provider}:primary`,
+				scope: { provider },
+				amount: { usedFraction: 0.65 },
+				window: { resetsAt: reset * 1000 },
+			},
+			{
+				id: `${provider}:secondary`,
+				scope: { provider },
+				amount: { usedFraction: 0.25 },
+				window: { resetsAt: report.fetchedAt + 600_000 },
+			},
+		],
+	});
+	expect(auth.usage.ingestHeaders(provider, headers, { credentialId: nextId })).toBe(true);
+	expect(await auth.usage.reports({ provider, background: true })).toHaveLength(2);
+	const date = vi.spyOn(Date, "now").mockReturnValue(reset * 1000);
+	try {
+		const later = await auth.usage.reports({ provider });
+		expect(later![0]!.limits.map(limit => limit.id)).toEqual([`${provider}:secondary`]);
+		date.mockReturnValue(reset * 1000 + 601_000);
+		expect(await auth.usage.reports({ provider })).toEqual([]);
+	} finally {
+		date.mockRestore();
+	}
 });
 
 it("publishes selection after the registration is committed", async () => {

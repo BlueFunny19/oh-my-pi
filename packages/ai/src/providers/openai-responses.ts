@@ -98,12 +98,15 @@ import { OpenAIResponsesRequestRejection } from "./openai-request-error";
 import { mergeHeaders } from "./anthropic-headers";
 import {
 	applyCodexCompatibilityHeaders,
+	applyCodexSessionMetadataHeaders,
 	type CodexMetadataSessionState,
 	type CodexRequestMetadata,
+	type CodexTurnStateCell,
+	createCodexMetadataSessionState,
 	createCodexRequestMetadata,
 	getCodexTurnStartedAtUnixMs,
-	getOrCreateCodexMetadataSessionState,
 	isCodexWithinTurnContinuation,
+	updateCodexSessionMetadataFromHeaders,
 } from "./openai-codex/turn-metadata";
 import type {
 	Tool as OpenAITool,
@@ -514,6 +517,13 @@ async function* resumeOpenAIResponsesEventStream(
 	} as unknown as ResponseStreamEvent;
 }
 
+interface ResponsesCodexSession {
+	scope: string;
+	metadata: CodexMetadataSessionState;
+	turnState: CodexTurnStateCell;
+	modelsEtag?: string;
+}
+
 export interface OpenAIResponsesProviderSessionState
 	extends ProviderSessionState, OpenAIStrictToolsState, OpenAIReasoningEffortFallbackState {
 	/**
@@ -526,8 +536,8 @@ export interface OpenAIResponsesProviderSessionState
 	closeCount: number;
 	/** Stateful `previous_response_id` chain baselines, keyed by baseUrl/model/session. */
 	chains: Map<string, OpenAIResponsesChainState>;
-	/** Persistent identities stay scoped to this Responses provider, separate from Codex sessions. */
-	metadataSessions: Map<string, CodexMetadataSessionState>;
+	/** One current registration and deployment per session. A fork cannot inherit routing tokens. */
+	metadataSessions: Map<string, ResponsesCodexSession>;
 	/** `configuration_update` effort baselines, keyed by baseUrl/model/session. */
 	effortControls: Map<string, OpenAIEffortControlState<ResponsesStableEffort>>;
 	/** Model scopes whose endpoint rejected `additional_tools` items: they redeclare their tools instead. */
@@ -779,11 +789,36 @@ function maybeAddOpenRouterAnthropicCacheControl(
 	params.cache_control = cacheRetention === "long" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
 }
 
+/** A new turn gets a fresh cell so late responses cannot repopulate a released or superseded turn. */
+function startResponsesCodexTurn(
+	sessionId: string | undefined,
+	scope: string,
+	context: Context,
+	sessions: Map<string, ResponsesCodexSession> | undefined,
+): ResponsesCodexSession {
+	const previous = sessionId ? sessions?.get(sessionId) : undefined;
+	const sameScope = previous?.scope === scope ? previous : undefined;
+	const continuation = sameScope && isCodexWithinTurnContinuation(context) ? sameScope : undefined;
+	// A compacted tool continuation may no longer include the initiating user message.
+	const startedAt = getCodexTurnStartedAtUnixMs(context, continuation?.metadata.turnStartedAtUnixMs);
+	if (continuation?.metadata.turnStartedAtUnixMs === startedAt) return continuation;
+	const identity = sameScope?.metadata ?? createCodexMetadataSessionState(sessionId ?? crypto.randomUUID());
+	const current: ResponsesCodexSession = {
+		scope,
+		metadata: { ...identity, turnId: undefined, turnStartedAtUnixMs: startedAt },
+		turnState: {},
+		modelsEtag: sameScope?.modelsEtag,
+	};
+	if (sessionId) sessions?.set(sessionId, current);
+	return current;
+}
+
 type ResponsesTransport = "websocket" | "sse";
 
 interface ResponsesAttemptContext {
 	mode: ResponsesTransport | undefined;
 	/** Reuse the same turn across transport retries and request repairs. */
+	codexSession?: ResponsesCodexSession;
 	persistentTurn?: CodexRequestMetadata;
 	/** Set once the server refused replayed encrypted reasoning; later attempts build without it. */
 	dropEncryptedReasoning: boolean;
@@ -962,6 +997,23 @@ const streamOpenAIResponsesOnce = (
 			const isSameSessionFork =
 				options?.cursorRole === "fork" &&
 				(options.parentSessionId === undefined || options.parentSessionId === options.sessionId);
+			if (bearerBaseUrl && deployment.responsesCodexCompat && !attemptContext.codexSession) {
+				// A refresh of the signing row keeps its route. SDK callers without a row
+				// can share only with the same bearer, which must never enter session state.
+				const credential = options?.credentialId ?? Bun.SHA256.hash(apiKey, "base64url");
+				attemptContext.codexSession = startResponsesCodexTurn(
+					normalizeOpenAIPromptCacheKey(options?.sessionId),
+					JSON.stringify([credential, requestUrl, model.requestModelId ?? model.id]),
+					context,
+					isSameSessionFork ? undefined : providerSessionState?.metadataSessions,
+				);
+			}
+			const codexSession = attemptContext.codexSession;
+			if (codexSession) {
+				const scopedHeaders = new Headers(headers);
+				applyCodexSessionMetadataHeaders(scopedHeaders, codexSession.turnState, codexSession);
+				headers = Object.fromEntries(scopedHeaders);
+			}
 			if (attemptContext.mode === "websocket") {
 				const endpoint = new URL(requestUrl);
 				const scope = transportScope ?? { url: endpoint.href, modelId: model.id, sessionId: undefined };
@@ -1062,17 +1114,12 @@ const streamOpenAIResponsesOnce = (
 					additionalToolsRejected,
 				);
 				const { params, trailingScaffoldingItems } = builtParams;
-				if (bearerBaseUrl && options?.reasoning === Effort.Persistent && params.reasoning?.effort === "disabled") {
+				if (codexSession && options?.reasoning === Effort.Persistent && params.reasoning?.effort === "disabled") {
 					if (!attemptContext.persistentTurn) {
-						const sessionId = normalizeOpenAIPromptCacheKey(options.sessionId);
-						const session = getOrCreateCodexMetadataSessionState(
-							sessionId ?? crypto.randomUUID(),
-							sessionId ? providerSessionState : undefined,
-						);
-						attemptContext.persistentTurn = createCodexRequestMetadata(session, "turn", {
+						attemptContext.persistentTurn = createCodexRequestMetadata(codexSession.metadata, "turn", {
 							persistent: true,
-							startNewTurn: !isCodexWithinTurnContinuation(context),
-							turnStartedAtUnixMs: getCodexTurnStartedAtUnixMs(context),
+							startNewTurn: false,
+							turnStartedAtUnixMs: codexSession.metadata.turnStartedAtUnixMs,
 							affinitySessionId: normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options)),
 						});
 					}
@@ -1092,6 +1139,7 @@ const streamOpenAIResponsesOnce = (
 				sentPreviousResponseId = chained.previousResponseId;
 				return { builtParams, chained: { ...chained, params: await applyPayloadReplacement(chained.params) } };
 			};
+			let responseHeaders: Headers | undefined;
 			let { builtParams, chained } = await prepareRequest();
 			let activeParams = builtParams.params;
 			let activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
@@ -1235,6 +1283,7 @@ const streamOpenAIResponsesOnce = (
 					// onResponse callback must not abort an already-connected stream.
 					clearTimeout(requestTimeout);
 					if (bearerBaseUrl) output.requestId = AIError.registrationHeaderId(response.headers, apiKey);
+					if (codexSession) responseHeaders = response.headers;
 					await notifyProviderResponse(
 						options,
 						response,
@@ -1488,6 +1537,14 @@ const streamOpenAIResponsesOnce = (
 					}
 				} catch (error) {
 					if (bearerBaseUrl && error instanceof OpenAIHttpError) {
+						const quota = AIError.registrationQuotaHeaders(error.headers);
+						if (quota && options?.onResponse) {
+							try {
+								await options.onResponse({ status: error.status, headers: quota }, model);
+							} catch {
+								// A failing usage observer must not change the registration's retry policy.
+							}
+						}
 						throw new AIError.RegistrationError(model.provider, error.captured.bodyJson, {
 							status: error.status,
 							headers: error.headers,
@@ -1628,6 +1685,9 @@ const streamOpenAIResponsesOnce = (
 					}
 
 					assertStreamSucceeded(output, model.provider, "runtime");
+					if (codexSession) {
+						updateCodexSessionMetadataFromHeaders(codexSession.turnState, codexSession, responseHeaders);
+					}
 					forwardAttemptEvents();
 					break;
 				} catch (error) {
@@ -2162,6 +2222,15 @@ export function buildParams(
 			return item;
 		},
 	});
+	// Only replay completed status for a call with its result. Never mutate the stored history.
+	if (resolveCredentialProviderPolicy(model).responsesCodexCompat) {
+		const answered = new Set(messages.filter(item => item.type === "function_call_output").map(item => item.call_id));
+		for (const [index, item] of messages.entries()) {
+			if (item.type === "function_call" && item.status === undefined && answered.has(item.call_id)) {
+				messages[index] = { ...item, status: "completed" };
+			}
+		}
+	}
 	// `video_read` is declared only when the input holds video, which is known once it is built:
 	// a carried `video_read` must still reach the model then.
 	if (videoReadCarriers.length > 0 && hasResponsesVideoItems(messages)) {
@@ -2488,6 +2557,7 @@ export function convertTools(
 ): OpenAITool[] {
 	const allowFreeform = supportsFreeformApplyPatch(model);
 	const rejectRootObjectUnion = model.compat.rejectRootObjectUnion;
+	const codexTools = resolveCredentialProviderPolicy(model).responsesCodexCompat === true;
 	const toolNaming = responsesToolNaming(model);
 	const out: OpenAITool[] = [];
 	let emittedVideoRead = false;
@@ -2525,13 +2595,13 @@ export function convertTools(
 			} as unknown as OpenAITool);
 			continue;
 		}
-		const strict = !NO_STRICT && strictMode && tool.strict !== false;
+		const strict = !NO_STRICT && strictMode && (codexTools ? tool.strict === true : tool.strict !== false);
 		const baseParameters = toolWireSchema(tool);
 		// MFJS must run AFTER the Responses sanitizer: the sanitizer normalizes
 		// `{}` → `true` (issue #1179), and Moonshot's validator rejects boolean
 		// subschemas ("property schema … must be an object"), so the Moonshot
 		// pass re-coerces them last.
-		const sanitized = sanitizeSchemaForOpenAIResponses(baseParameters);
+		const sanitized = sanitizeSchemaForOpenAIResponses(baseParameters, { repairArrayItems: codexTools });
 		const providerParameters = rejectRootObjectUnion ? flattenExclusiveRequiredRootUnion(sanitized) : sanitized;
 		const responseParameters =
 			model.compat.toolSchemaFlavor === "moonshot-mfjs"

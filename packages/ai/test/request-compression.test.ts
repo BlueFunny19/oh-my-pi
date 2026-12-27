@@ -63,6 +63,38 @@ const proxyPage = (status: number) =>
 afterEach(() => resetRequestCompressionForTesting());
 
 describe("wrapFetchForRequestCompression", () => {
+	it("compresses subscription requests without replaying an admission failure or a proxy denial", async () => {
+		const endpoint = "https://api.openai.com/v1/responses";
+		const subscription = model("openai-chatgpt", "openai-responses", "https://api.openai.com/v1");
+		const denied = Response.json(
+			{ error: { code: "subscription_sharing_unsupported_capability", message: "Unsupported Content-Encoding" } },
+			{ status: 400 },
+		);
+		const noRetry = Response.json(
+			{ error: { message: "Failed to decompress" } },
+			{ status: 415, headers: { "x-should-retry": "false" } },
+		);
+		const refusal = proxyPage(403);
+		const unsupported = Response.json({ error: { message: "Unsupported Content-Encoding" } }, { status: 415 });
+		const { calls, fetch } = captureFetch([denied, noRetry, refusal, unsupported]);
+		const send = wrapFetchForRequestCompression(fetch, subscription);
+		expect(await send(endpoint, post())).toBe(denied);
+		expect(await send(endpoint, post())).toBe(noRetry);
+		expect(await send(endpoint, post())).toBe(refusal);
+		expect((await send(endpoint, post())).status).toBe(200);
+		await send(endpoint, post());
+		expect(calls.map(call => call.headers["Content-Encoding"])).toEqual([
+			"zstd",
+			"zstd",
+			"zstd",
+			"zstd",
+			undefined,
+			undefined,
+		]);
+		expect(decode(calls[0]!.body, Bun.zstdDecompressSync)).toBe(LARGE_BODY);
+		expect(calls[4]!.body).toBe(LARGE_BODY);
+	});
+
 	it("gzips large bodies to the official Anthropic API without disturbing other headers", async () => {
 		const { calls, fetch } = captureFetch([]);
 		await wrapFetchForRequestCompression(fetch, anthropic)(ANTHROPIC_URL, post());

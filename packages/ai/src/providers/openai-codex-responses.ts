@@ -101,6 +101,7 @@ import {
 } from "./openai-codex/request-transformer";
 import {
 	applyCodexCompatibilityHeaders,
+	applyCodexSessionMetadataHeaders,
 	type CodexCompatibilityIdentity,
 	type CodexMetadataSessionState,
 	type CodexRequestMetadata,
@@ -111,6 +112,9 @@ import {
 	getOrCreateCodexMetadataSessionState,
 	isCodexWithinTurnContinuation,
 	type OpenAICodexRequestKind,
+	updateCodexSessionMetadataFromHeaders,
+	X_CODEX_TURN_STATE_HEADER,
+	X_MODELS_ETAG_HEADER,
 } from "./openai-codex/turn-metadata";
 export type { OpenAICodexRequestKind } from "./openai-codex/turn-metadata";
 import { applyCodexAccessPrograms, dropRejectedCodexAccessPrograms } from "./openai-codex/access-programs";
@@ -365,8 +369,6 @@ const unsupportedSteeringLanes = new LRUCache<string, true>({ max: 256, ttl: 4 *
 const CODEX_RETRYABLE_EVENT_MESSAGE =
 	/processing your request|retry your request|temporar(?:y|ily)|overloaded|service.?unavailable|internal error|server error/i;
 
-const X_CODEX_TURN_STATE_HEADER = "x-codex-turn-state";
-const X_MODELS_ETAG_HEADER = "x-models-etag";
 /** WebSocket frames cannot carry per-request HTTP headers; codex-rs mirrors the lite marker into `client_metadata` under this key. */
 const CODEX_WS_RESPONSES_LITE_CLIENT_METADATA_KEY = "ws_request_header_x_openai_internal_codex_responses_lite";
 /** `response.metadata` payload key carrying ChatGPT moderation metadata. */
@@ -942,23 +944,6 @@ function isCodexWebSocketRetryableStreamError(error: unknown): boolean {
  */
 function isCodexHeaderMetadataEvent(type: unknown): boolean {
 	return type === "codex.response.metadata" || type === "response.metadata";
-}
-
-function updateCodexSessionMetadataFromHeaders(
-	turnState: CodexTurnStateCell | undefined,
-	state: CodexWebSocketSessionState | undefined,
-	headers: Headers | Record<string, string> | null | undefined,
-): void {
-	if ((!turnState && !state) || !headers) return;
-	const resolvedHeaders = headers instanceof Headers ? headers : new Headers(headers);
-	const responseTurnState = resolvedHeaders.get(X_CODEX_TURN_STATE_HEADER);
-	if (turnState && turnState.value === undefined && responseTurnState && responseTurnState.length > 0) {
-		turnState.value = responseTurnState;
-	}
-	const modelsEtag = resolvedHeaders.get(X_MODELS_ETAG_HEADER);
-	if (state && modelsEtag && modelsEtag.length > 0) {
-		state.modelsEtag = modelsEtag;
-	}
 }
 
 /** @internal Exported for tests. */
@@ -4374,16 +4359,7 @@ function createCodexHeaders(
 		headers.delete(OPENAI_HEADERS.WINDOW_ID);
 		headers.delete(OPENAI_HEADERS.TURN_METADATA);
 	}
-	if (turnState?.value) {
-		headers.set(X_CODEX_TURN_STATE_HEADER, turnState.value);
-	} else {
-		headers.delete(X_CODEX_TURN_STATE_HEADER);
-	}
-	if (state?.modelsEtag) {
-		headers.set(X_MODELS_ETAG_HEADER, state.modelsEtag);
-	} else {
-		headers.delete(X_MODELS_ETAG_HEADER);
-	}
+	applyCodexSessionMetadataHeaders(headers, turnState, state);
 	if (transport === "sse") {
 		headers.set("accept", "text/event-stream");
 		headers.set("content-type", "application/json");

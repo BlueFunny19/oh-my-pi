@@ -57,6 +57,8 @@ export function matchesUsageAccount(
 	},
 ): boolean {
 	if (account.provider !== undefined && report.provider !== account.provider) return false;
+	const registration = usageReportMetadataValue(report, "registrationHash");
+	if (registration || account.registrationHash) return !!registration && registration === account.registrationHash;
 	const org = account.orgId?.trim().toLowerCase() || undefined;
 	const reportOrg = usageReportMetadataValue(report, "orgId")?.toLowerCase() || undefined;
 	if (org !== reportOrg && (!options?.allowMissingOrg || (org && reportOrg))) return false;
@@ -84,6 +86,8 @@ export function matchesUsageAccount(
 }
 
 function usageReportIdentifiers(report: UsageReport): string[] {
+	const registration = usageReportMetadataValue(report, "registrationHash");
+	if (registration) return [`${report.provider}:registration:${registration}`];
 	const identifiers: string[] = [];
 	const email = usageReportMetadataValue(report, "email");
 	if (email) identifiers.push(`email:${email.toLowerCase()}`);

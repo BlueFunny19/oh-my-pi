@@ -26,6 +26,7 @@ import type {
 	UsageReport,
 } from "../usage";
 import { githubApiBaseUrlFor } from "../usage/github-copilot";
+import { parseCodexRateLimitHeaders } from "../usage/openai-codex";
 import { DEFAULT_USAGE_PROVIDERS } from "../usage/registry";
 import { wrapFetchForProxy } from "../utils/proxy";
 import { raceSignal } from "./abort";
@@ -45,7 +46,7 @@ import type { CredentialPool } from "./pool";
 import type { RankingStrategyResolver } from "../usage/registry";
 import { mergeRefreshedOrganizationScope, oauthRefreshSkewMs } from "./refresh";
 import type { OAuthRefresher } from "./refresh";
-import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
+import { registrationIdentityHash, USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
 import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi, UsageHeaderIngestOptions } from "./types";
 import {
@@ -165,6 +166,8 @@ export class UsageService implements UsageApi {
 	/** One probe per credential report key, tagged with the refresh epoch it can answer. */
 	#usageRequestInFlight: Map<string, { refreshEpoch: number; promise: Promise<UsageReport | null> }> = new Map();
 	#usageHeaderIngestAt: Map<string, number> = new Map();
+	/** Observed locally only. Direct-use logins never enter a usage adapter, broker or durable cache. */
+	#registrationReports = new Map<string, UsageReport>();
 	#usageReportsInFlight: Map<string, Promise<UsageReport[] | null>> = new Map();
 	/** Background Copilot billing-mode probes, one per token hash for the life of the process. */
 	#billingModeProbes: Map<string, Promise<void>> = new Map();
@@ -771,6 +774,28 @@ export class UsageService implements UsageApi {
 
 	/** Merge rate-limit headers into the latest account report. */
 	ingestHeaders(provider: Provider, headers: Record<string, string>, options?: UsageHeaderIngestOptions): boolean {
+		if (authPolicyFor(provider)?.responsesBearerBaseUrl) {
+			// A sticky account can change before the response arrives. Only accept the actual signing row.
+			if (options?.credentialId === undefined || providerPauseReason(provider) !== undefined) return false;
+			const report = parseCodexRateLimitHeaders(headers, Date.now(), {
+				provider,
+				responseStatus: options.responseStatus,
+			});
+			if (!report) return false;
+			const credential = this.#signingOAuth(provider, options);
+			const registrationHash = credential && registrationIdentityHash(provider, credential);
+			if (!registrationHash || !credential) return false;
+			report.metadata = {
+				...report.metadata,
+				credentialId: options.credentialId,
+				registrationHash,
+				email: credential.email,
+				accountId: credential.accountId,
+				orgId: credential.orgId,
+			};
+			this.#registrationReports.set(registrationHash, report);
+			return true;
+		}
 		const parseHeaders = this.providerFor(provider)?.parseRateLimitHeaders;
 		if (!parseHeaders) return false;
 
@@ -1204,8 +1229,26 @@ export class UsageService implements UsageApi {
 	 * blocks say ({@link blockUsageReports}).
 	 */
 	async reports(options?: UsageReportsOptions): Promise<UsageReport[] | null> {
-		const reports = await this.#fetchReports(options);
+		const reports =
+			options?.provider && authPolicyFor(options.provider)?.responsesBearerBaseUrl
+				? []
+				: await this.#fetchReports(options);
 		const derived = this.#blockReports(reports, options?.provider);
+		const now = Date.now();
+		for (const [key, report] of this.#registrationReports) {
+			if (options?.provider && options.provider !== report.provider) continue;
+			const row = this.#deps.pool.entries(report.provider).find(entry => entry.id === report.metadata?.credentialId);
+			const limits = report.limits.filter(limit =>
+				limit.window?.resetsAt !== undefined
+					? limit.window.resetsAt > now
+					: report.fetchedAt + USAGE_REPORT_TTL_MS > now,
+			);
+			if (!row || registrationIdentityHash(report.provider, row.credential) !== key || !limits.length) {
+				this.#registrationReports.delete(key);
+				continue;
+			}
+			if (providerPauseReason(report.provider) === undefined) derived.push({ ...report, limits });
+		}
 		return derived.length === 0 ? reports : [...(reports ?? []), ...derived];
 	}
 

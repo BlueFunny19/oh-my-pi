@@ -354,6 +354,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-websockets": { key: "supportsWebsockets", set: "catalog", shape: "scalar", values: [true, false] },
 	/** The provider serves the `omp-tunnel.v1` WebSocket tunnel at `/v1/tunnel` of its origin; enablement is the client's. */
 	"supports-delta-tunnel": { key: "supportsDeltaTunnel", set: "catalog", shape: "scalar", values: [true, false] },
+	/** Codex-compatible routing headers, function schemas and completed tool-call history over Responses SSE. */
+	"responses-codex-compat": { key: "responsesCodexCompat", set: "catalog", shape: "scalar", values: [true, false] },
 	"responses-stateless-only": {
 		key: "responsesStatelessOnly",
 		set: "catalog",

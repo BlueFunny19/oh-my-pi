@@ -428,6 +428,7 @@ function isCodexRequestAllowed(args: { allowed?: boolean; limitReached?: boolean
 }
 
 function buildUsageLimit(args: {
+	provider?: string;
 	key: "primary" | "secondary";
 	window: ParsedUsageWindow;
 	accountId?: string;
@@ -440,10 +441,10 @@ function buildUsageLimit(args: {
 	const usageWindow = buildUsageWindow(args.window, args.key, args.nowMs);
 	const amount = buildUsageAmount(args.window);
 	return {
-		id: `openai-codex:${args.key}`,
+		id: `${args.provider ?? "openai-codex"}:${args.key}`,
 		label: usageWindow.label,
 		scope: {
-			provider: "openai-codex",
+			provider: args.provider ?? "openai-codex",
 			windowId: usageWindow.id,
 			shared: true,
 		},
@@ -561,14 +562,16 @@ function buildSpendCapLimit(cap: ParsedSpendCap, accountId: string | undefined, 
 export function parseCodexRateLimitHeaders(
 	headers: Record<string, string>,
 	now = Date.now(),
-	context?: { responseStatus?: number },
+	context?: { responseStatus?: number; provider?: string },
 ): UsageReport | null {
+	const provider = context?.provider ?? "openai-codex";
 	const parseWindow = (key: "primary" | "secondary"): ParsedUsageWindow | undefined => {
 		const usedPercent = toNumber(headers[`x-codex-${key}-used-percent`]);
 		if (usedPercent === undefined) return undefined;
 		const windowMinutes = toNumber(headers[`x-codex-${key}-window-minutes`]);
 		const resetAt = toNumber(headers[`x-codex-${key}-reset-at`]);
 		return {
+			resetAfterSeconds: toNumber(headers[`x-codex-${key}-reset-after-seconds`]),
 			usedPercent,
 			limitWindowSeconds: windowMinutes === undefined ? undefined : windowMinutes * 60,
 			resetAt,
@@ -581,13 +584,18 @@ export function parseCodexRateLimitHeaders(
 	const requestSucceeded =
 		context?.responseStatus !== undefined && context.responseStatus >= 200 && context.responseStatus < 300;
 	const verdict = requestSucceeded ? { allowed: true, limitReached: false } : {};
-	if (primary) limits.push(buildUsageLimit({ key: "primary", window: primary, ...verdict, nowMs: now }));
-	if (secondary) limits.push(buildUsageLimit({ key: "secondary", window: secondary, ...verdict, nowMs: now }));
+	if (primary) limits.push(buildUsageLimit({ provider, key: "primary", window: primary, ...verdict, nowMs: now }));
+	if (secondary)
+		limits.push(buildUsageLimit({ provider, key: "secondary", window: secondary, ...verdict, nowMs: now }));
+	const plan = headers["x-codex-plan-type"];
 	return {
-		provider: "openai-codex",
+		provider,
 		fetchedAt: now,
 		limits,
-		metadata: { source: "ratelimit-headers" },
+		metadata: {
+			source: "ratelimit-headers",
+			...(plan && /^[a-z][a-z0-9_-]{0,31}$/i.test(plan) ? { planType: plan } : {}),
+		},
 	};
 }
 

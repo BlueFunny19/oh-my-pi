@@ -18,8 +18,51 @@ export function codexPersistentMessageMetadata(kind: "instructions" | "turn_budg
 	return { internal_chat_message_metadata_passthrough: { content_item_kinds: [`persistent_mode.${kind}`] } };
 }
 
+export const X_CODEX_TURN_STATE_HEADER = "x-codex-turn-state";
+export const X_MODELS_ETAG_HEADER = "x-models-etag";
+
 export interface CodexTurnStateCell {
 	value?: string;
+}
+
+interface CodexModelsState {
+	modelsEtag?: string;
+}
+
+/** The first routing token belongs to one turn. The model version follows the latest response. */
+export function updateCodexSessionMetadataFromHeaders(
+	turnState: CodexTurnStateCell | undefined,
+	state: CodexModelsState | undefined,
+	headers: Headers | Record<string, string> | null | undefined,
+): void {
+	if ((!turnState && !state) || !headers) return;
+	const resolvedHeaders = headers instanceof Headers ? headers : new Headers(headers);
+	const responseTurnState = resolvedHeaders.get(X_CODEX_TURN_STATE_HEADER);
+	if (turnState && turnState.value === undefined && responseTurnState && responseTurnState.length > 0) {
+		turnState.value = responseTurnState;
+	}
+	const modelsEtag = resolvedHeaders.get(X_MODELS_ETAG_HEADER);
+	if (state && modelsEtag && modelsEtag.length > 0) {
+		state.modelsEtag = modelsEtag;
+	}
+}
+
+/** Override caller-supplied routing headers, including when this request starts a fresh turn. */
+export function applyCodexSessionMetadataHeaders(
+	headers: Headers,
+	turnState?: CodexTurnStateCell,
+	state?: CodexModelsState,
+): void {
+	if (turnState?.value) {
+		headers.set(X_CODEX_TURN_STATE_HEADER, turnState.value);
+	} else {
+		headers.delete(X_CODEX_TURN_STATE_HEADER);
+	}
+	if (state?.modelsEtag) {
+		headers.set(X_MODELS_ETAG_HEADER, state.modelsEtag);
+	} else {
+		headers.delete(X_MODELS_ETAG_HEADER);
+	}
 }
 
 /** Request classification encoded in Codex turn metadata. */
@@ -80,7 +123,7 @@ const CODEX_RESERVED_METADATA_KEYS: Record<string, true> = {
 	workspaces: true,
 };
 
-function createCodexMetadataSessionState(sessionId: string): CodexMetadataSessionState {
+export function createCodexMetadataSessionState(sessionId: string): CodexMetadataSessionState {
 	return {
 		sessionId,
 		threadId: crypto.randomUUID(),
@@ -200,14 +243,14 @@ export function applyCodexCompatibilityHeaders(headers: Headers, metadata: Codex
 	}
 }
 
-export function getCodexTurnStartedAtUnixMs(context: Context): number {
+export function getCodexTurnStartedAtUnixMs(context: Context, fallback?: number): number {
 	for (let i = context.messages.length - 1; i >= 0; i--) {
 		const message = context.messages[i];
 		if (message?.role === "user" && Number.isFinite(message.timestamp)) {
 			return Math.trunc(message.timestamp);
 		}
 	}
-	return Date.now();
+	return fallback ?? Date.now();
 }
 
 /**

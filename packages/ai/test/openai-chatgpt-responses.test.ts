@@ -5,7 +5,6 @@ import { generateHostedImage, generateImage } from "@oh-my-pi/pi-ai/images";
 import { createNativeJudge } from "@oh-my-pi/pi-ai/judgment/native";
 import { DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import type { ResponseCreateParamsStreaming } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { rerank } from "@oh-my-pi/pi-ai/rerank";
 import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
@@ -171,6 +170,39 @@ describe("ChatGPT registration failures", () => {
 		expect(result.errorMessage).not.toMatch(/hidden|refresh_token/);
 		if (code === "subscription_sharing_user_not_eligible")
 			expect(result.errorMessage).toContain("workspace policy denies access");
+	});
+
+	test("a quota denial delivers only numeric usage headers for the signing row and remains terminal", async () => {
+		const observations: unknown[] = [];
+		const reply = await streamSimple(model, context, {
+			apiKey: async () => ({ apiKey: "registered", credentialId: 12 }),
+			onResponse(response) {
+				observations.push(response);
+				throw new Error("observer failed");
+			},
+			fetch: async () =>
+				Response.json(
+					{ error: { code: "subscription_sharing_usage_limit_exceeded" } },
+					{
+						status: 429,
+						headers: {
+							"x-codex-primary-used-percent": "100",
+							"x-codex-primary-reset-after-seconds": "120",
+							"x-codex-secondary-used-percent": "hidden",
+							"x-codex-turn-state": "opaque",
+							"set-cookie": "private",
+						},
+					},
+				),
+		}).result();
+		expect(reply.errorCode).toBe("subscription_sharing_usage_limit_exceeded");
+		expect(observations).toEqual([
+			{
+				status: 429,
+				credentialId: 12,
+				headers: { "x-codex-primary-used-percent": "100", "x-codex-primary-reset-after-seconds": "120" },
+			},
+		]);
 	});
 
 	test("a plain expired token still recovers once with the refreshed bearer", async () => {
@@ -437,10 +469,11 @@ describe("ChatGPT subscription Responses transport", () => {
 	})![0]!;
 
 	test("sends native Persistent turn metadata without hosted clocks or configuration updates and restores High", async () => {
-		const requests: Request[] = [];
-		const fetch: FetchImpl = async (url, init) => {
-			requests.push(new Request(String(url), init));
-			return completion();
+		const capture = captureFetch(() => completion());
+		const { requests } = capture;
+		const fetch: FetchImpl = (url, init) => {
+			expect(init?.redirect).toBe("error");
+			return capture(url, init);
 		};
 		const context: Context = {
 			messages: [{ role: "user", content: "hello", timestamp: 0 }],
@@ -455,9 +488,8 @@ describe("ChatGPT subscription Responses transport", () => {
 		expect(requests).toHaveLength(3);
 		const request = requests[0]!;
 		expect(request.url).toBe("https://api.openai.com/v1/responses");
-		expect(request.redirect).toBe("error");
 		const header = "x-codex-turn-metadata";
-		const body = (await request.json()) as ResponseCreateParamsStreaming;
+		const body = request.body;
 		expect(body).toMatchObject({
 			store: false,
 			stream: true,
@@ -474,7 +506,7 @@ describe("ChatGPT subscription Responses transport", () => {
 		expect(body.tools).toContainEqual(expect.objectContaining({ type: "function", name: "lookup" }));
 		expect(body.tools).not.toContainEqual({ type: "clock" });
 		expect(body.input).not.toContainEqual(expect.objectContaining({ type: "configuration_update" }));
-		const next = (await requests[1]!.json()) as ResponseCreateParamsStreaming;
+		const next = requests[1]!.body;
 		expect(next.reasoning).toMatchObject({ effort: "high" });
 		expect(requests[1]!.headers.has(header)).toBe(false);
 		expect(next).not.toHaveProperty("client_metadata");
@@ -547,9 +579,12 @@ describe("ChatGPT subscription Responses transport", () => {
 	});
 
 	test("keeps one SIWC turn through two tool calls, clock and renewal, and filters replayed configuration updates", async () => {
-		const fetch = captureFetch((_, index) =>
-			index < 2 ? sse(toolEvents("lookup", "{}", `resp_${index}`, `call_${index}`)) : completion(),
-		);
+		const fetch = captureFetch((_, index) => {
+			const response = index < 2 ? sse(toolEvents("lookup", "{}", `resp_${index}`, `call_${index}`)) : completion();
+			response.headers.set("x-codex-turn-state", `route-${index}`);
+			response.headers.set("x-models-etag", `models-${index}`);
+			return response;
+		});
 		const context: Context = {
 			messages: [{ role: "user", content: "lookup", timestamp: 100 }],
 			tools: [{ name: "lookup", description: "Find a record", parameters: { type: "object", properties: {} } }],
@@ -594,8 +629,15 @@ describe("ChatGPT subscription Responses transport", () => {
 			expect(body.input).not.toContainEqual(expect.objectContaining({ type: "configuration_update" }));
 			expect(body).not.toHaveProperty("previous_response_id");
 		}
-		const last = fetch.requests[2]!.body.input;
+		const [firstRequest, secondRequest, thirdRequest] = fetch.requests;
+		expect(firstRequest!.headers.has("x-codex-turn-state")).toBe(false);
+		expect(secondRequest!.headers.get("x-codex-turn-state")).toBe("route-0");
+		expect(thirdRequest!.headers.get("x-codex-turn-state")).toBe("route-0");
+		expect(secondRequest!.headers.get("x-models-etag")).toBe("models-0");
+		expect(thirdRequest!.headers.get("x-models-etag")).toBe("models-1");
+		const last = thirdRequest!.body.input;
 		for (const call_id of ["call_0", "call_1"]) {
+			expect(last).toContainEqual(expect.objectContaining({ type: "function_call", call_id, status: "completed" }));
 			expect(last).toContainEqual(expect.objectContaining({ type: "function_call_output", call_id }));
 		}
 		expect(last).toContainEqual(
@@ -604,6 +646,130 @@ describe("ChatGPT subscription Responses transport", () => {
 				internal_chat_message_metadata_passthrough: { content_item_kinds: ["persistent_mode.turn_budget"] },
 			}),
 		);
+	});
+
+	test("keeps ordinary tool continuations on their route without forwarding it to a new turn, fork or login", async () => {
+		const fetch = captureFetch((_, index) => {
+			const response = index === 0 ? sse(toolEvents("lookup", "{}", "resp_1", "call_1")) : completion();
+			response.headers.set("x-codex-turn-state", `route-${index}`);
+			response.headers.set("x-models-etag", `models-${index}`);
+			return response;
+		});
+		const context: Context = {
+			messages: [{ role: "user", content: "lookup", timestamp: 1 }],
+			tools: [{ name: "lookup", description: "Find a record", parameters: { type: "object", properties: {} } }],
+		};
+		const state = new Map<string, ProviderSessionState>();
+		const send = async (apiKey = "first", cursorRole: "main" | "fork" = "main") => {
+			const result = await streamSimple(astra, context, {
+				apiKey,
+				sessionId: "shared",
+				cursorRole,
+				providerSessionState: state,
+				reasoning: Effort.High,
+				headers: { "X-Codex-Turn-State": "injected", "X-Models-Etag": "injected" },
+				fetch,
+			}).result();
+			expect(result.stopReason).not.toBe("error");
+			return result;
+		};
+		const first = await send();
+		const call = first.content.find(block => block.type === "toolCall")!;
+		context.messages.push(first, toolResult(call.id, "lookup", "found"));
+		await send("first", "fork");
+		await send();
+		context.messages.push({ role: "user", timestamp: 2, content: "again" });
+		await send();
+		await send("second");
+		for (const session of state.values()) session.releaseSession?.("shared");
+		await send("second");
+		expect(
+			fetch.requests.map(({ headers }) => [headers.get("x-codex-turn-state"), headers.get("x-models-etag")]),
+		).toEqual([
+			[null, null],
+			[null, null],
+			["route-0", "models-0"],
+			[null, "models-2"],
+			[null, null],
+			[null, null],
+		]);
+	});
+
+	test("a late response cannot overwrite a newer turn when only the tool continuation remains in context", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const fetch = captureFetch(async (_, index) => {
+			if (index === 0) {
+				started.resolve();
+				await release.promise;
+			}
+			const response = index === 1 ? sse(toolEvents("lookup", "{}", "resp_2", "call_2")) : completion();
+			response.headers.set("x-codex-turn-state", `route-${index}`);
+			response.headers.set("x-models-etag", `models-${index}`);
+			return response;
+		});
+		const session = { sessionId: "shared", apiKey: "registered", fetch, providerSessionState: new Map() };
+		const first = streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "old", timestamp: 1 }] },
+			session,
+		).result();
+		await started.promise;
+		const next = await streamSimple(model, { messages: [{ role: "user", content: "new", timestamp: 2 }] }, session)
+			.result()
+			.finally(() => release.resolve());
+		expect((await first).stopReason).toBe("stop");
+		const call = next.content.find(block => block.type === "toolCall")!;
+		const tail: Context = { messages: [next, toolResult(call.id, "lookup", "found")] };
+		expect((await streamSimple(model, tail, session).result()).stopReason).toBe("stop");
+		expect(fetch.requests[2]!.headers.get("x-codex-turn-state")).toBe("route-1");
+		expect(fetch.requests[2]!.headers.get("x-models-etag")).toBe("models-1");
+	});
+
+	test("ignores routing information from a rejected stream and does not resend its subscription error", async () => {
+		const fetch = captureFetch((_, index) => {
+			if (index > 0) return completion();
+			const response = sse([
+				{
+					type: "response.failed",
+					response: {
+						status: "failed",
+						error: { code: "subscription_sharing_usage_limit_exceeded" },
+					},
+				},
+			]);
+			response.headers.set("x-codex-turn-state", "failed-state");
+			response.headers.set("x-models-etag", "failed-etag");
+			return response;
+		});
+		const session = { sessionId: "failed", apiKey: "registered", fetch, providerSessionState: new Map() };
+		const context: Context = { messages: [{ role: "user", content: "ask", timestamp: 1 }] };
+		expect((await streamSimple(model, context, session).result()).stopReason).toBe("error");
+		expect(fetch.requests).toHaveLength(1);
+		expect((await streamSimple(model, context, session).result()).stopReason).toBe("stop");
+		expect(fetch.requests[1]!.headers.has("x-models-etag")).toBe(false);
+	});
+
+	test("leaves optional function arguments optional, honors strict opt-ins and uses the default SSE padding", async () => {
+		const fetch = captureFetch();
+		const parameters = { type: "object", properties: { query: { type: "string" } }, additionalProperties: false };
+		const context: Context = {
+			messages: [{ role: "user", content: "lookup", timestamp: 1 }],
+			tools: [
+				{ name: "lookup", description: "Find a record", parameters },
+				{ name: "exact", description: "Match a record", parameters, strict: true },
+				{ name: "fuzzy", description: "Match loosely", parameters, strict: false },
+			],
+		};
+		const reply = await streamSimple(astra, context, { fetch, apiKey: "registered" }).result();
+		expect(reply.stopReason).toBe("stop");
+		const body = fetch.requests[0]!.body;
+		const tools = body.tools as Record<string, unknown>[];
+		expect(tools[0]).not.toHaveProperty("strict");
+		expect(tools[0]!.parameters).not.toHaveProperty("required");
+		expect(tools[1]).toMatchObject({ strict: true, parameters: { required: ["query"] } });
+		expect(tools[2]).toMatchObject({ strict: false });
+		expect(body).not.toHaveProperty("stream_options");
 	});
 
 	test("uses the public SSE endpoint and omits unsupported payload fields", async () => {

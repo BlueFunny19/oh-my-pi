@@ -1,5 +1,6 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { CompiledRegistrationError } from "@oh-my-pi/pi-catalog/compat/types";
+import { toNumber } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import type { RawSseEvent } from "../types";
@@ -113,6 +114,23 @@ export function canRepairRegistrationRequest(provider: string, error: OpenAIHttp
 	if (error.status !== 400 && error.status !== 422) return false;
 	const fields = details(error.captured.bodyJson);
 	return !recognizedCode(provider, fields) && safeText(fields.message, accessToken, 512) !== undefined;
+}
+
+/** On a failed request expose only numeric usage observations, never arbitrary error headers. */
+export function registrationQuotaHeaders(headers: Headers | undefined): Record<string, string> | undefined {
+	if (!headers) return undefined;
+	const snapshot: Record<string, string> = {};
+	let hasUsage = false;
+	for (const key of ["primary", "secondary"]) {
+		for (const field of ["used-percent", "window-minutes", "reset-at", "reset-after-seconds"]) {
+			const name = `x-codex-${key}-${field}`;
+			const value = toNumber(headers.get(name));
+			if (value === undefined || value < 0) continue;
+			snapshot[name] = String(value);
+			if (field === "used-percent") hasUsage = true;
+		}
+	}
+	return hasUsage ? snapshot : undefined;
 }
 
 export function registrationHeaderId(headers: Headers | undefined, accessToken: string): string | undefined {
