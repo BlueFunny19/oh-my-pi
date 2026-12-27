@@ -1913,6 +1913,7 @@ export interface SkillReference {
 
 export type Tool =
 	| FunctionTool
+	| { type: "clock" }
 	| FileSearchTool
 	| ComputerTool
 	| ComputerUsePreviewTool
@@ -2285,6 +2286,7 @@ export type Metadata = {
 
 export interface Reasoning {
 	effort?: ReasoningEffort | null;
+	experimental?: { persistent: { deadline: "24h" } };
 	mode?: "pro" | null;
 	generate_summary?: "auto" | "concise" | "detailed" | null;
 	summary?: "auto" | "concise" | "detailed" | null;

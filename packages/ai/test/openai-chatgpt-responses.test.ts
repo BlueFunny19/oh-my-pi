@@ -5,6 +5,7 @@ import { generateHostedImage, generateImage } from "@oh-my-pi/pi-ai/images";
 import { createNativeJudge } from "@oh-my-pi/pi-ai/judgment/native";
 import { DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import type { ResponseCreateParamsStreaming } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { rerank } from "@oh-my-pi/pi-ai/rerank";
 import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
@@ -14,6 +15,8 @@ import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
+import { parseChatGPTModels } from "@oh-my-pi/pi-catalog/discovery/chatgpt";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
 const model = getBundledModel<"openai-responses">("openai-chatgpt", "gpt-6.2-sol");
@@ -426,6 +429,46 @@ describe("ChatGPT registration failures", () => {
 });
 
 describe("ChatGPT subscription Responses transport", () => {
+	test("sends public Persistent reasoning with a clock and restores fixed effort on the next SIWC turn", async () => {
+		const astra = parseChatGPTModels(model.provider, {
+			models: [{ slug: "gpt-6.3-astra", visibility: "list", supported_reasoning_levels: ["high", "persistent"] }],
+		})![0]!;
+		const requests: Request[] = [];
+		const fetch: FetchImpl = async (url, init) => {
+			requests.push(new Request(String(url), init));
+			return completion();
+		};
+		const context: Context = {
+			messages: [{ role: "user", content: "hello", timestamp: 0 }],
+			tools: [{ name: "lookup", description: "Find a record", parameters: { type: "object", properties: {} } }],
+		};
+		const session = { sessionId: "siwc-persistent", apiKey: "registered", fetch, providerSessionState: new Map() };
+		for (const reasoning of [Effort.Persistent, Effort.High]) {
+			const reply = await streamSimple(astra, context, { ...session, reasoning }).result();
+			expect(reply.stopReason).toBe("stop");
+			context.messages.push(reply, { role: "user", content: "continue", timestamp: 1 });
+		}
+		expect(requests).toHaveLength(2);
+		const request = requests[0]!;
+		expect(request.url).toBe("https://api.openai.com/v1/responses");
+		expect(request.headers.has("x-codex-turn-metadata")).toBe(false);
+		const body = (await request.json()) as ResponseCreateParamsStreaming;
+		expect(body).toMatchObject({
+			store: false,
+			stream: true,
+			reasoning: { experimental: { persistent: { deadline: "24h" } } },
+		});
+		expect(body.reasoning).not.toHaveProperty("effort");
+		expect(body.tools).toContainEqual(expect.objectContaining({ type: "function", name: "lookup" }));
+		expect(body.tools?.filter(tool => tool.type === "clock")).toEqual([{ type: "clock" }]);
+		const next = (await requests[1]!.json()) as ResponseCreateParamsStreaming;
+		expect(next.reasoning).toMatchObject({ effort: "high" });
+		expect(next.reasoning).not.toHaveProperty("experimental");
+		expect(next.tools).not.toContainEqual({ type: "clock" });
+		expect(next.input).not.toContainEqual(expect.objectContaining({ type: "configuration_update" }));
+		expect(next).not.toHaveProperty("previous_response_id");
+	});
+
 	test("uses the public SSE endpoint and omits unsupported payload fields", async () => {
 		let url: string | URL | Request | undefined;
 		let init: RequestInit | undefined;

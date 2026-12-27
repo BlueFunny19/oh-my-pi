@@ -41,7 +41,7 @@ export interface CodexRequestOptions {
 	/** Suppress native reasoning by sending `reasoning.effort: "none"`. */
 	reasoningOff?: boolean;
 	reasoningSummary?: ReasoningConfig["summary"] | null;
-	/** Explicit `reasoning.context` override. Omitted by default; Responses Lite forces `all_turns` as required by that transport. */
+	/** Responses Lite requires `all_turns`. Persistent also defaults to it on supporting models. */
 	reasoningContext?: CodexReasoningContext;
 	textVerbosity?: "low" | "medium" | "high";
 	include?: string[];
@@ -52,7 +52,11 @@ export interface CodexRequestOptions {
 	responsesLite?: boolean;
 }
 
+/** Only locally projected controls can acquire Codex metadata after replay sanitization. */
+export const CODEX_PERSISTENT_KIND = Symbol("codexPersistentKind");
+
 export interface InputItem {
+	[CODEX_PERSISTENT_KIND]?: "instructions" | "turn_budget";
 	id?: string | null;
 	type?: string | null;
 	role?: string;
@@ -189,6 +193,9 @@ function getReasoningConfig(
 	if (options.reasoningSummary !== null && model.compat.supportsReasoningSummary) {
 		config.summary = options.reasoningSummary ?? "auto";
 	}
+	if (effort === Effort.Persistent && model.compat.supportsAllTurnsReasoningContext) {
+		config.context = "all_turns";
+	}
 	return config;
 }
 function filterInput(input: InputItem[] | undefined): InputItem[] | undefined {
@@ -196,8 +203,8 @@ function filterInput(input: InputItem[] | undefined): InputItem[] | undefined {
 
 	return input
 		.filter(item => item.type !== "item_reference")
-		.map(item =>
-			stripOpenAIResponsesInternalMetadataForReplay(
+		.map(item => {
+			const sanitized = stripOpenAIResponsesInternalMetadataForReplay(
 				item,
 				item.type !== "computer_call" &&
 					item.type !== "video_metadata_call" &&
@@ -205,8 +212,14 @@ function filterInput(input: InputItem[] | undefined): InputItem[] | undefined {
 					item.id != null
 					? "drop-id"
 					: "preserve",
-			),
-		);
+			);
+			if (!sanitized[CODEX_PERSISTENT_KIND]) return sanitized;
+			const { [CODEX_PERSISTENT_KIND]: kind, ...message } = sanitized;
+			return {
+				...message,
+				internal_chat_message_metadata_passthrough: { content_item_kinds: [`persistent_mode.${kind}`] },
+			};
+		});
 }
 
 const CODEX_ORPHAN_OUTPUT_LIMIT = 16_000;

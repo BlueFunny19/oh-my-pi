@@ -28,6 +28,7 @@ import type {
 	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
+import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -474,7 +475,59 @@ describe("openai-codex streaming", () => {
 			disableReasoning,
 		}).result();
 		expect(result.stopReason).toBe("stop");
-		expect(fetch.requests[0]!.body.reasoning).toMatchObject({ effort: expected });
+		const { headers, body } = fetch.requests[0]!;
+		expect(body.reasoning).toMatchObject({ effort: expected });
+		const metadata = requireRecord(body.client_metadata, "client_metadata");
+		expect(metadata["x-codex-turn-metadata"]).toBe(headers.get("x-codex-turn-metadata"));
+		expect(parseTurnMetadata(metadata).reasoning_effort).toBe(disableReasoning ? undefined : "persistent");
+		if (!disableReasoning) {
+			expect(body.reasoning).toMatchObject({ context: "all_turns" });
+			expect(body.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "disabled" } });
+		}
+	});
+
+	it("preserves Codex turn identity across a Persistent budget renewal after a tool result", async () => {
+		const model = createCodexTestModel(undefined, { id: "gpt-6.3-astra", preferWebsockets: false });
+		const fetch = captureFetch();
+		using options = wsSession("persistent-renewal", { fetch, reasoning: "persistent" });
+		const context = createCodexTestContext();
+		const first = await runCodex(model, context, options);
+		const next = withToolContinuation(context, first);
+		next.messages.push({
+			role: "developer",
+			persistentControl: "turn_budget",
+			content: "Renewed",
+			timestamp: Date.now(),
+			synthetic: true,
+		});
+		const reminder = { role: "developer" as const, content: "Current time", timestamp: Date.now(), synthetic: true };
+		markPerCallContextMessage(reminder);
+		next.messages.push(reminder);
+		const second = await runCodex(model, next, options);
+		expect(second.stopReason).toBe("stop");
+		const metadata = fetch.requests.map(request =>
+			parseTurnMetadata(requireRecord(request.body.client_metadata, "metadata")),
+		);
+		expect(metadata[1]).toMatchObject({ turn_id: metadata[0]!.turn_id, reasoning_effort: "persistent" });
+	});
+
+	it("marks only the active Persistent WebSocket turn even when the baseline effort stays disabled", async () => {
+		const model = createCodexTestModel(undefined, { id: "gpt-6.3-astra" });
+		const ws = installScriptedWebSocket(replyWithAnswer);
+		using options = wsSession("persistent-switch");
+		const context = createCodexTestContext();
+		const first = await runCodex(model, context, { ...options, reasoning: "persistent" });
+		expect(first.stopReason).toBe("stop");
+		const metadata = requireRecord(ws.requests[0]?.client_metadata, "client_metadata");
+		expect(parseTurnMetadata(metadata).reasoning_effort).toBe("persistent");
+		expect(metadata["x-codex-turn-metadata"]).toBe(ws.headers()?.["x-codex-turn-metadata"]);
+		const followup = nextTurn(context, first, "again");
+		expect((await runCodex(model, followup, { ...options, reasoning: "high" })).stopReason).toBe("stop");
+		const second = ws.requests[1]!;
+		expect(
+			parseTurnMetadata(requireRecord(second.client_metadata, "client_metadata")).reasoning_effort,
+		).toBeUndefined();
+		expect(second.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
 	});
 
 	describe.each(["websocket", "sse"] as const)("%s streamed retry advice", transport => {

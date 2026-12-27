@@ -14,7 +14,24 @@ interface Control {
 	timestamp: number;
 	active: boolean;
 	deadline?: number;
+	instructions?: DeveloperMessage;
 	message: DeveloperMessage;
+}
+
+function controlMessage(
+	kind: NonNullable<DeveloperMessage["persistentControl"]>,
+	now: number,
+	deadline?: number,
+): DeveloperMessage {
+	const content = prompt
+		.render(persistentTemplate, {
+			active: kind !== "disabled",
+			instructions: kind === "instructions",
+			now: new Date(now).toISOString(),
+			deadline: deadline === undefined ? undefined : new Date(deadline).toISOString(),
+		})
+		.trim();
+	return { role: "developer", content, persistentControl: kind, synthetic: true, timestamp: now };
 }
 
 function matchesAnchor(control: Control, messages: Message[]): boolean {
@@ -82,21 +99,17 @@ export class PersistentThinking {
 		const budgetChanged = active && (newTurn || deadline !== last?.deadline);
 		const clockDue = active && last && after > last.after && now - last.message.timestamp >= 1000;
 		if (changed || budgetChanged || clockDue) {
-			const content = prompt
-				.render(persistentTemplate, {
-					active,
-					changed,
-					now: new Date(now).toISOString(),
-					deadline: deadline !== undefined && budgetChanged ? new Date(deadline).toISOString() : undefined,
-				})
-				.trim();
+			// Keep the two items anchored together. A clock tick or deadline
+			// renewal must never re-emit the original instructions.
+			const budget = budgetChanged ? deadline : undefined;
 			controls.push({
 				after,
 				role: anchor.role,
 				timestamp: anchor.timestamp,
 				active,
 				deadline,
-				message: { role: "developer", content, synthetic: true, timestamp: now },
+				instructions: active && changed ? controlMessage("instructions", now) : undefined,
+				message: controlMessage(!active ? "disabled" : budget === undefined ? "clock" : "turn_budget", now, budget),
 			});
 		}
 
@@ -139,12 +152,7 @@ export class PersistentThinking {
 		if (!count) return context;
 		const projected = this.#project(messages, historyEnd, count);
 		if (this.#controls[count - 1]!.active) {
-			projected.push({
-				role: "developer",
-				content: prompt.render(persistentTemplate, { active: false }).trim(),
-				synthetic: true,
-				timestamp: messages[historyEnd]!.timestamp,
-			});
+			projected.push(controlMessage("disabled", messages[historyEnd]!.timestamp));
 		}
 		for (let index = historyEnd; index < messages.length; index++) projected.push(messages[index]!);
 		return { ...context, messages: projected };
@@ -178,6 +186,7 @@ export class PersistentThinking {
 		for (let i = 0; i < count; i++) {
 			const control = this.#controls[i]!;
 			while (index < control.after) projected.push(messages[index++]!);
+			if (control.instructions) projected.push(control.instructions);
 			projected.push(control.message);
 		}
 		while (index < end) projected.push(messages[index++]!);

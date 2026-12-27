@@ -65,7 +65,12 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
-import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
+import {
+	clearStreamingPartialJson,
+	isPerCallContextMessage,
+	kStreamingLastParseLen,
+	kStreamingPartialJson,
+} from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { rawSseEvent } from "../utils/sse-debug";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -87,6 +92,7 @@ import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { notifyProviderRetry } from "../utils/retry-wait";
 import { customToolInput, wireGrammarDefinition } from "./grammar";
 import {
+	CODEX_PERSISTENT_KIND,
 	type CodexLiteShapedBody,
 	type CodexReasoningContext,
 	type CodexRequestOptions,
@@ -122,6 +128,7 @@ import {
 export { setCodexAttestationProvider } from "./openai-codex-attestation";
 export type { CodexAttestationProvider } from "./openai-codex-attestation";
 import {
+	createOpenAIEffortControlState,
 	type OpenAIEffortControlState,
 	planStableOpenAIEffort,
 	resolveOpenAIEffortControlState,
@@ -554,6 +561,7 @@ const CODEX_RESERVED_METADATA_KEYS: Record<string, true> = {
 	[OPENAI_HEADERS.PARENT_THREAD_ID]: true,
 	[OPENAI_HEADERS.SUBAGENT]: true,
 	request_kind: true,
+	reasoning_effort: true,
 	compaction: true,
 	turn_started_at_unix_ms: true,
 	forked_from_thread_id: true,
@@ -656,6 +664,7 @@ function createCodexRequestMetadata(
 	requestKind: OpenAICodexRequestKind,
 	options: {
 		startNewTurn: boolean;
+		persistent?: boolean;
 		turnStartedAtUnixMs?: number;
 		clientMetadata?: Readonly<Record<string, string>>;
 		parentTurnId?: string;
@@ -687,6 +696,7 @@ function createCodexRequestMetadata(
 		request_kind: requestKind,
 	};
 	if (parentTurnId) turnMetadata.parent_turn_id = parentTurnId;
+	if (options.persistent) turnMetadata.reasoning_effort = "persistent";
 	if (options.compaction) {
 		turnMetadata.compaction = {
 			trigger: options.compaction.trigger,
@@ -1492,6 +1502,8 @@ function createCodexRequestContext(
 	const turnState = standaloneCompaction ? {} : getOrCreateCodexTurnState(metadataSession, sessionKey);
 	const requestMetadata = createCodexRequestMetadata(metadataSession, requestKind, {
 		startNewTurn,
+		// The request-level wire effort can belong to an earlier turn.
+		persistent: !compaction && codexReasoningControls(model, options).reasoningEffort === "persistent",
 		turnStartedAtUnixMs: compaction
 			? startNewTurn || !metadataSession.turnId
 				? Date.now()
@@ -1655,7 +1667,11 @@ function applyCodexStableEffort(
 	if (effort === undefined || effort === "none" || !body.input) return;
 	const providerState = getCodexProviderSessionState(options?.providerSessionState);
 	const sessionId = normalizeOpenAIPromptCacheKey(options?.sessionId);
-	if (!providerState || !sessionId) return;
+	const persistent = effort === "disabled" && !options?.codexCompaction;
+	if (!providerState || !sessionId) {
+		if (persistent) planStableOpenAIEffort(createOpenAIEffortControlState(""), body.input, effort, undefined, true);
+		return;
+	}
 	const state = resolveOpenAIEffortControlState(
 		providerState.effortControls,
 		id => `${model.id}\u0000${id}`,
@@ -1666,10 +1682,10 @@ function applyCodexStableEffort(
 			? peekCodexProviderSessionState(options.parentProviderSessionState)?.effortControls
 			: providerState.effortControls,
 	);
-	const lowest = options?.minimizeEffort ? lowestCodexWireEffort(model) : undefined;
+	const lowest = options?.minimizeEffort && !persistent ? lowestCodexWireEffort(model) : undefined;
 	body.reasoning = {
 		...body.reasoning,
-		effort: planStableOpenAIEffort(state, body.input, effort, lowest === "none" ? undefined : lowest),
+		effort: planStableOpenAIEffort(state, body.input, effort, lowest === "none" ? undefined : lowest, persistent),
 	};
 }
 
@@ -2103,16 +2119,17 @@ function getCodexTurnStartedAtUnixMs(context: Context): number {
 }
 
 /**
- * True when the request continues the current turn (everything after the
- * last assistant message is tool results), false when a new user turn starts.
+ * A tool result can be followed by Persistent controls and per-call
+ * reminders. Neither starts a new turn.
  * Mirrors codex-rs, which scopes `x-codex-turn-state` to a single turn and
  * clears it when the next one begins.
  */
 function isCodexWithinTurnContinuation(context: Context): boolean {
 	for (let i = context.messages.length - 1; i >= 0; i--) {
-		const role = context.messages[i]?.role;
-		if (role === "toolResult") continue;
-		return role === "assistant";
+		const message = context.messages[i];
+		if (message?.role === "toolResult") continue;
+		if (message?.role === "developer" && (message.persistentControl || isPerCallContextMessage(message))) continue;
+		return message?.role === "assistant";
 	}
 	return false;
 }
@@ -4692,7 +4709,15 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 
 			const normalizedContent = normalizeInputMessageContent(model, msg.content);
 			if (normalizedContent.length === 0) continue;
-			messages.push({ role: msg.role, content: normalizedContent });
+			const control = msg.role === "developer" ? msg.persistentControl : undefined;
+			messages.push({
+				role: msg.role,
+				content: normalizedContent,
+				...((control === "instructions" || control === "turn_budget") && {
+					type: "message" as const,
+					[CODEX_PERSISTENT_KIND]: control,
+				}),
+			});
 			msgIndex += 1;
 			continue;
 		}

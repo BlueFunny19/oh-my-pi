@@ -17,6 +17,12 @@ provider "openai-chatgpt" {
 		image-model #false
 	}
 
+	// Public Responses exposes Persistent separately from the fixed effort
+	// list. Only a listed Astra can opt in; this does not seed the model.
+	models "gpt-6.3-astra" {
+		thinking-efforts "low" "medium" "high" "xhigh" "max" "persistent"
+	}
+
 	// Documented subscription model, retained for offline selection.
 	seed api="openai-responses" base-url="https://api.openai.com/v1" bundle="always" {
 		model "gpt-6.2-sol" name="GPT-6.2 Sol" {

@@ -165,15 +165,26 @@ describe("openai-codex configuration_update", () => {
 			item.type === "configuration_update" ? [item] : item.role === "user" ? ["user"] : [],
 		);
 
+	const persistentModel = createCodexModel("gpt-6.3-astra", {
+		compat: { supportsConfigurationUpdate: true },
+		thinking: {
+			mode: "effort",
+			efforts: [Effort.Low, Effort.High, Effort.Persistent],
+			effortMap: { persistent: "disabled" },
+		},
+	});
+
+	it("keeps a single Persistent marker when a retry restores the original level at the same position", async () => {
+		const session = { sessionId: "retry", providerSessionState: new Map<string, ProviderSessionState>() };
+		const send = (reasoning: "persistent" | "high") =>
+			buildTransformedCodexRequestBody(persistentModel, turnContext([firstUser]), { ...session, reasoning });
+		await send("persistent");
+		expect(shape((await send("high")).input)).toEqual([update("high"), "user"]);
+		expect(shape((await send("persistent")).input)).toEqual([update("disabled"), "user"]);
+	});
+
 	it("replays persistent as disabled between ordinary efforts without changing the baseline", async () => {
-		const model = createCodexModel("gpt-6.3-astra", {
-			compat: { supportsConfigurationUpdate: true },
-			thinking: {
-				mode: "effort",
-				efforts: [Effort.Low, Effort.High, Effort.Persistent],
-				effortMap: { persistent: "disabled" },
-			},
-		});
+		const model = persistentModel;
 		const session = {
 			apiKey: "token",
 			sessionId: "persistent",

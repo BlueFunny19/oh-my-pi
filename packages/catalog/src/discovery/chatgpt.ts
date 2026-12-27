@@ -1,7 +1,7 @@
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { buildModel } from "../build";
 import { authPolicyFor } from "../compat/auth";
-import { THINKING_EFFORTS } from "../effort";
+import { Effort, THINKING_EFFORTS } from "../effort";
 import { getBundledModel } from "../models";
 import {
 	OPENAI_COMPAT_DISCOVERY_DEFAULT_CONTEXT_WINDOW,
@@ -16,7 +16,9 @@ function advertisedThinking(entry: Record<string, unknown>): ThinkingConfig | un
 	const offered = new Set(levels.map(level => (isRecord(level) ? level.effort : level)));
 	const efforts = THINKING_EFFORTS.filter(effort => offered.has(effort));
 	if (!efforts.length) return undefined;
-	const defaultLevel = efforts.find(effort => effort === entry.default_reasoning_level);
+	const defaultLevel = efforts.find(
+		effort => effort !== Effort.Persistent && effort === entry.default_reasoning_level,
+	);
 	return { mode: "effort", efforts, ...(defaultLevel && { defaultLevel }) };
 }
 
@@ -67,9 +69,7 @@ export function parseChatGPTModels(provider: string, payload: unknown): Model<"o
 				cost: reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				reasoning: row.reasoning ?? reference?.reasoning,
 				...(thinking && { thinking }),
-				...(row.supportsPersistentThinking !== undefined && {
-					supportsPersistentThinking: row.supportsPersistentThinking,
-				}),
+				...(row.persistentTurnBudget && { persistentTurnBudget: row.persistentTurnBudget }),
 				...(row.serviceTiers && { serviceTiers: row.serviceTiers }),
 			}),
 		);

@@ -199,23 +199,26 @@ function syncOpenAIEffortControlState(state: OpenAIEffortControlState<string>, i
  * would otherwise send at the request level. `minimized` replaces it once a
  * baseline exists, where the change rides an update and keeps the cached
  * prefix; a request that sets the baseline runs at `requested`. Returns the
- * effort to send at the request level (the baseline).
+ * effort to send at the request level (the baseline). Codex Persistent also
+ * records the initial setting so the first update is replayed in place.
  */
 export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort extends string>(
 	state: OpenAIEffortControlState<TEffort>,
 	input: Array<TItem | ConfigurationUpdateItem>,
 	requested: TEffort,
 	minimized?: TEffort,
+	emitInitialUpdate = false,
 ): TEffort {
 	syncOpenAIEffortControlState(state, input);
 	const effectiveRequested = state.fallbackEfforts?.[requested] ?? requested;
 	const effectiveMinimized = minimized !== undefined ? (state.fallbackEfforts?.[minimized] ?? minimized) : undefined;
-	if (state.baseEffort === undefined) {
-		state.baseEffort = effectiveRequested;
+	const first = state.baseEffort === undefined;
+	const baseline = (state.baseEffort ??= effectiveRequested);
+	if (first && !emitInitialUpdate) {
 		state.currentEffort = effectiveRequested;
-		return effectiveRequested;
+		return baseline;
 	}
-	const effort = effectiveMinimized ?? effectiveRequested;
+	const effort = first ? effectiveRequested : (effectiveMinimized ?? effectiveRequested);
 	if (state.currentEffort !== effort) {
 		const last = input[input.length - 1];
 		const index = last && "role" in last && last.role === "user" ? input.length - 1 : input.length;
@@ -225,9 +228,9 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 		} else {
 			state.transitions.push({ index, anchor: effortControlAnchor(input, index), effort });
 		}
-		// A change back to the effort already in force at that position is a
-		// no-op on the wire; drop it rather than send a redundant item.
-		let preceding = state.baseEffort;
+		// A retry can undo a pending change at this position. Keep the
+		// explicit first marker even when it matches the request baseline.
+		let preceding = baseline;
 		let precedingIndex = -1;
 		for (const transition of state.transitions) {
 			if (transition.index < index && transition.index > precedingIndex) {
@@ -235,7 +238,7 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 				precedingIndex = transition.index;
 			}
 		}
-		if (effort === preceding) {
+		if (effort === preceding && !(emitInitialUpdate && precedingIndex === -1)) {
 			state.transitions = state.transitions.filter(transition => transition.index !== index);
 		}
 		state.currentEffort = effort;
@@ -250,5 +253,5 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 		});
 		offset++;
 	}
-	return state.baseEffort;
+	return baseline;
 }

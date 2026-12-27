@@ -1,8 +1,8 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
-import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import { minimumSupportedEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type {
 	CatalogPolicyInputs,
@@ -1174,8 +1174,11 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 ): OpenAICompatPolicy {
 	const baseCompat = (options.compat ?? model.compat) as OpenAICompatPolicyCompat;
 	const requestedEffort = options.reasoning;
-	if (requestedEffort === "persistent") {
-		throw new Error(`Thinking effort persistent is not supported by ${model.provider}/${model.id}`);
+	if (requestedEffort === Effort.Persistent) {
+		if (options.endpoint !== "responses" || model.api !== "openai-responses") {
+			throw new Error(`Thinking effort persistent is not supported by ${model.provider}/${model.id}`);
+		}
+		requireSupportedEffort(model, Effort.Persistent);
 	}
 	const modelSupported = Boolean(model.reasoning);
 	const forcedToolChoiceSuppressesReasoning =
@@ -1203,9 +1206,11 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 		? "caller"
 		: conflictDisableReason;
 	const enabledBeforeThinkingVariant = requestedAndAllowed && disableReason === undefined;
+	// Persistent selects a deadline, so there is no fixed effort to remap.
+	const fixedEffort = requestedEffort === Effort.Persistent ? undefined : requestedEffort;
 	const baseWireEffort =
-		enabledBeforeThinkingVariant && requestedEffort !== undefined
-			? mapOpenAIReasoningEffort(model, baseCompat, requestedEffort)
+		enabledBeforeThinkingVariant && fixedEffort !== undefined
+			? mapOpenAIReasoningEffort(model, baseCompat, fixedEffort)
 			: undefined;
 	const disabledByNoneEffort =
 		enabledBeforeThinkingVariant &&
@@ -1218,7 +1223,7 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 		options.omitReasoningEffort ?? (compat.omitReasoningEffort || !compat.supportsReasoningEffort);
 	const disableMode = compat.reasoningDisableMode;
 	let wireEffort =
-		enabled && requestedEffort !== undefined ? mapOpenAIReasoningEffort(model, compat, requestedEffort) : undefined;
+		enabled && fixedEffort !== undefined ? mapOpenAIReasoningEffort(model, compat, fixedEffort) : undefined;
 	const disabledWithoutRequest =
 		modelSupported &&
 		requestedEffort === undefined &&
@@ -2743,7 +2748,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					? msg.content.toWellFormed()
 					: undefined;
 			messages.push({
-				role: "user",
+				role: msg.role === "developer" && msg.persistentControl ? "developer" : "user",
 				content:
 					developerText !== undefined
 						? escapeControlTokens
@@ -5136,6 +5141,15 @@ export function applyResponsesCompatPolicy<P extends ResponseCreateParamsStreami
 	type ReasoningParam = NonNullable<ResponseCreateParamsStreaming["reasoning"]>;
 	const summary = options?.reasoningSummary;
 	const requested = reasoning.requestedEffort;
+	if (requested === Effort.Persistent) {
+		// Public Responses requires the hosted clock and a fixed 24h window.
+		// An effort, including Codex's "disabled", is mutually exclusive with it.
+		params.reasoning = { experimental: { persistent: { deadline: "24h" } } };
+		if (summary !== null) params.reasoning.summary = summary ?? "auto";
+		const tools = (params.tools ??= []);
+		if (!tools.some(tool => tool.type === "clock")) tools.push({ type: "clock" });
+		return;
+	}
 	if (requested === undefined || reasoning.omitReasoningEffort) {
 		// No effort on the wire: a summary level goes alone so the host keeps its default effort.
 		if (summary) params.reasoning = { summary } as P["reasoning"] & ReasoningParam;

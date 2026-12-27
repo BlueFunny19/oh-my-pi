@@ -1787,6 +1787,8 @@ export interface UserMessage {
 export interface DeveloperMessage {
 	role: "developer";
 	content: string | UserContentBlock[];
+	/** Session-owned controls, retained in place for replay but never written to the transcript. */
+	persistentControl?: "instructions" | "turn_budget" | "clock" | "disabled";
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */

@@ -6,6 +6,7 @@ import {
 	saveChatGPTRegistration,
 	selectChatGPTRegistration,
 } from "@oh-my-pi/pi-ai/oauth/openai-chatgpt-state";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
@@ -20,6 +21,11 @@ import {
 	sortModelItems,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-browser";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import {
+	clampAutoThinkingEffort,
+	newSessionThinkingLevel,
+	resolveConfiguredThinkingLevel,
+} from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const provider = "openai-chatgpt";
@@ -128,6 +134,35 @@ test("the picker uses only listed ChatGPT slugs in server order and does not bin
 	expect(
 		requests.map(request => [request.method, request.url, request.redirect, request.headers.get("authorization")]),
 	).toEqual([["GET", "https://api.openai.com/v1/models", "error", "Bearer access-first"]]);
+});
+
+test("only listed SIWC Astra gains opt-in Persistent without changing advertised depths or the offline default", async () => {
+	const id = "gpt-6.3-astra";
+	const online = registry(async () =>
+		Response.json({
+			models: [
+				{
+					...listed(id),
+					supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }],
+					default_reasoning_level: "high",
+				},
+				{ ...listed("gpt-6.2-sol"), supported_reasoning_levels: ["low", "persistent"] },
+				{ slug: "gpt-6.3-astra-wm", visibility: "hide" },
+			],
+		}),
+	);
+	await online.refreshProvider(provider, "online");
+	const offline = registry(async () => {
+		throw new Error("offline");
+	});
+	await offline.refreshProvider(provider, "offline");
+	expect(ids(offline)).toEqual([id, "gpt-6.2-sol"]);
+	const astra = resolveCliModel({ cliModel: provider + "/" + id, modelRegistry: offline }).model!;
+	expect(astra.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Persistent]);
+	expect(resolveConfiguredThinkingLevel(astra, Effort.Persistent)).toBe(Effort.Persistent);
+	expect(clampAutoThinkingEffort(astra, Effort.Max)).toBe(Effort.High);
+	expect(newSessionThinkingLevel(astra, undefined, Effort.Low)).toBe(Effort.High);
+	expect(offline.find(provider, "gpt-6.2-sol")!.thinking?.efforts).toEqual([Effort.Low]);
 });
 
 test("an old session retains its registration's roster when the default changes, even after an offline restart", async () => {

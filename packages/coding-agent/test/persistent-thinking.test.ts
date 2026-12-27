@@ -1,11 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import type { Context, Model, SimpleStreamOptions, UserMessage } from "@oh-my-pi/pi-ai";
+import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { parseChatGPTModels } from "@oh-my-pi/pi-catalog/discovery/chatgpt";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { PersistentThinking } from "@oh-my-pi/pi-coding-agent/session/persistent-thinking";
 
-const model = getBundledModel("openai-codex", "gpt-6.3-astra");
-const persistent: SimpleStreamOptions = { reasoning: Effort.Persistent, sessionId: "root" };
+const model = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.3-astra");
+const persistent = { reasoning: Effort.Persistent, sessionId: "root" } satisfies SimpleStreamOptions;
 const start = Date.UTC(2026, 11, 10, 4);
 const hour = 3_600_000;
 const user = (timestamp: number): UserMessage => ({ role: "user", timestamp, content: "Keep watching the deployment" });
@@ -20,6 +23,60 @@ function times(context: Context): string[] {
 }
 
 describe("Persistent turn controls", () => {
+	it("tags distinct Codex instructions and budget, keeping the first configuration across retries and renewals", async () => {
+		const mode = new PersistentThinking({ root: true });
+		const options = { ...persistent, providerSessionState: new Map() };
+		const send = (context: Context, now: number) =>
+			buildTransformedCodexRequestBody(model, mode.transform(context, model, options, start, now), options);
+		const initial = await send(first, start);
+		const instructions = {
+			role: "developer",
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["persistent_mode.instructions"] },
+		};
+		const budget = {
+			role: "developer",
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["persistent_mode.turn_budget"] },
+		};
+		const update = { type: "configuration_update", reasoning: { effort: "disabled" } };
+		const input = initial.input!;
+		expect(input).toContainEqual(expect.objectContaining(instructions));
+		expect(input).toContainEqual(
+			expect.objectContaining({
+				...budget,
+				content: [{ type: "input_text", text: expect.stringContaining("2026-12-11T04:00:00.000Z") }],
+			}),
+		);
+		expect(input).toContainEqual(update);
+		expect((await send(first, start + 3000)).input).toEqual(input);
+		const renewed = (await send(extended, start + 13 * hour)).input!;
+		expect(renewed.slice(0, input.length)).toEqual(input);
+		const added = renewed.slice(input.length);
+		expect(added).toContainEqual(expect.objectContaining(budget));
+		expect(added).not.toContainEqual(expect.objectContaining(instructions));
+		expect(added).not.toContainEqual(update);
+	});
+
+	it("keeps the SIWC budget and developer roles without sending Codex passthrough metadata", () => {
+		const astra = parseChatGPTModels("openai-chatgpt", {
+			models: [
+				{
+					visibility: "list",
+					slug: "gpt-6.3-astra",
+					supported_reasoning_levels: ["high", "max"],
+					model_messages: { persistent_turn_budget: { budget_seconds: 120, refresh_interval_seconds: 60 } },
+				},
+			],
+		})![0]!;
+		const mode = new PersistentThinking({ root: true });
+		const initial = mode.transform(first, astra, persistent, start, start);
+		const next = mode.transform(extended, astra, persistent, start, start + 60_000);
+		expect(times(initial)).toEqual(["2026-12-10T04:00:00.000Z", "2026-12-10T04:02:00.000Z"]);
+		expect(times(next).at(-1)).toBe("2026-12-10T04:03:00.000Z");
+		const { params } = buildParams(astra, initial, persistent, undefined);
+		expect(params.input).toMatchObject([{ role: "user" }, { role: "developer" }, { role: "developer" }]);
+		expect(JSON.stringify(params.input)).not.toContain("internal_chat_message_metadata_passthrough");
+	});
+
 	it("keeps retries and earlier requests byte-stable, renews from the actual wake, and restores the deadline after compaction", () => {
 		const mode = new PersistentThinking({ root: true });
 		const send = (context: Context, now: number) => mode.transform(context, model, persistent, start, now);
@@ -66,7 +123,11 @@ describe("Persistent turn controls", () => {
 		expect(mode.transform(first, model, { ...persistent, forceReasoningOff: true }, start, start)).toBe(first);
 		const initial = mode.transform(first, model, persistent, start, start);
 		const off = mode.transform(extended, model, ordinary, start, start + hour);
-		expect(off.messages.map(message => message.role)).toEqual(["user", "developer", "user", "developer"]);
+		expect(off.messages.slice(0, initial.messages.length)).toEqual(initial.messages);
+		expect(off.messages.slice(initial.messages.length)).toMatchObject([
+			extended.messages[1]!,
+			{ role: "developer", persistentControl: "disabled" },
+		]);
 		expect(times(off)).toEqual(times(initial));
 		expect(mode.transform(extended, model, ordinary, start, start + 2 * hour)).toEqual(off);
 		expect(mode.transform(first, model, { ...ordinary, sessionId: "other" }, start, start)).toBe(first);
