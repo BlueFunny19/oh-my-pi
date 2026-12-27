@@ -1308,17 +1308,14 @@ function resolvePersistentThinking(
 	thinking: ThinkingConfig,
 ): ThinkingConfig | undefined {
 	const offered = thinking.efforts.includes(Effort.Persistent);
-	// Public Responses takes an experimental deadline instead of a wire
-	// effort. Keep the live depths, adding this mode only on curated routes.
-	if (
-		spec.api === "openai-responses" &&
-		rule.efforts?.includes(Effort.Persistent) &&
-		spec.supportsPersistentThinking !== false
-	) {
+	// A curated Responses deployment may add the mode to a live list of ordinary depths.
+	const curated = spec.api === "openai-responses" && rule.efforts?.includes(Effort.Persistent);
+	if (!offered && !spec.supportsPersistentThinking && !curated) return thinking;
+	const wire = spec.api === "openai-codex-responses" || curated ? rule.effortMap?.[Effort.Persistent] : undefined;
+	// The public Responses deadline protocol has no wire effort.
+	if (curated && wire === undefined && spec.supportsPersistentThinking !== false) {
 		return offered ? thinking : { ...thinking, efforts: [...thinking.efforts, Effort.Persistent] };
 	}
-	if (!offered && !spec.supportsPersistentThinking) return thinking;
-	const wire = spec.api === "openai-codex-responses" ? rule.effortMap?.[Effort.Persistent] : undefined;
 	if (wire !== undefined && spec.supportsPersistentThinking !== false) {
 		if (offered && thinking.effortMap?.[Effort.Persistent] === wire) return thinking;
 		return {

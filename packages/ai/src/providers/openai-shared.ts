@@ -25,7 +25,8 @@ import {
 	removeBlankCoreWeaveProjectHeaders,
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
-import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { resolveCatalogPolicy, resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { codexPersistentMessageMetadata, codexPersistentWireEffort } from "./openai-codex/turn-metadata";
 import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	$env,
@@ -1206,8 +1207,13 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 		? "caller"
 		: conflictDisableReason;
 	const enabledBeforeThinkingVariant = requestedAndAllowed && disableReason === undefined;
-	// Persistent selects a deadline, so there is no fixed effort to remap.
-	const fixedEffort = requestedEffort === Effort.Persistent ? undefined : requestedEffort;
+	// Direct subscriptions use the Codex effort. Public API Persistent selects a hosted deadline.
+	const fixedEffort =
+		requestedEffort === Effort.Persistent
+			? resolveResponsesBearerBaseUrl(model)
+				? codexPersistentWireEffort(model)
+				: undefined
+			: requestedEffort;
 	const baseWireEffort =
 		enabledBeforeThinkingVariant && fixedEffort !== undefined
 			? mapOpenAIReasoningEffort(model, baseCompat, fixedEffort)
@@ -2743,12 +2749,26 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				supportsVideoRead,
 			);
 			if (!content) continue;
+			const control = msg.role === "developer" ? msg.persistentControl : undefined;
+			if (
+				(control === "instructions" || control === "turn_budget") &&
+				options.model.thinking?.effortMap?.[Effort.Persistent] === "disabled" &&
+				resolveResponsesBearerBaseUrl(options.model)
+			) {
+				messages.push({
+					type: "message",
+					role: "developer",
+					content,
+					...codexPersistentMessageMetadata(control),
+				});
+				continue;
+			}
 			const developerText =
 				options.developerStringContent && msg.role === "developer" && typeof msg.content === "string"
 					? msg.content.toWellFormed()
 					: undefined;
 			messages.push({
-				role: msg.role === "developer" && msg.persistentControl ? "developer" : "user",
+				role: control ? "developer" : "user",
 				content:
 					developerText !== undefined
 						? escapeControlTokens
@@ -5142,6 +5162,12 @@ export function applyResponsesCompatPolicy<P extends ResponseCreateParamsStreami
 	const summary = options?.reasoningSummary;
 	const requested = reasoning.requestedEffort;
 	if (requested === Effort.Persistent) {
+		if (reasoning.wireEffort === "disabled") {
+			params.reasoning = { effort: reasoning.wireEffort };
+			if (policy.compat.supportsAllTurnsReasoningContext) params.reasoning.context = "all_turns";
+			if (summary !== null) params.reasoning.summary = summary ?? "auto";
+			return;
+		}
 		// Public Responses requires the hosted clock and a fixed 24h window.
 		// An effort, including Codex's "disabled", is mutually exclusive with it.
 		params.reasoning = { experimental: { persistent: { deadline: "24h" } } };

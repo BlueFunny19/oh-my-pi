@@ -56,7 +56,7 @@ describe("Persistent turn controls", () => {
 		expect(added).not.toContainEqual(update);
 	});
 
-	it("keeps the SIWC budget and developer roles without sending Codex passthrough metadata", () => {
+	it("sends marked SIWC instructions once and renews the marked budget without configuration updates", () => {
 		const astra = parseChatGPTModels("openai-chatgpt", {
 			models: [
 				{
@@ -73,8 +73,22 @@ describe("Persistent turn controls", () => {
 		expect(times(initial)).toEqual(["2026-12-10T04:00:00.000Z", "2026-12-10T04:02:00.000Z"]);
 		expect(times(next).at(-1)).toBe("2026-12-10T04:03:00.000Z");
 		const { params } = buildParams(astra, initial, persistent, undefined);
-		expect(params.input).toMatchObject([{ role: "user" }, { role: "developer" }, { role: "developer" }]);
-		expect(JSON.stringify(params.input)).not.toContain("internal_chat_message_metadata_passthrough");
+		const control = (kind: string) => ({
+			role: "developer",
+			type: "message",
+			internal_chat_message_metadata_passthrough: { content_item_kinds: [`persistent_mode.${kind}`] },
+		});
+		expect(params.reasoning).toMatchObject({ effort: "disabled", context: "all_turns" });
+		expect(params.input).toMatchObject([{ role: "user" }, control("instructions"), control("turn_budget")]);
+		const renewed = buildParams(astra, next, persistent, undefined).params.input!;
+		expect(renewed.slice(0, 3)).toEqual(params.input!);
+		expect(renewed.slice(3)).toMatchObject([
+			{ role: "user" },
+			{
+				...control("turn_budget"),
+				content: [{ type: "input_text", text: expect.stringContaining("2026-12-10T04:03:00.000Z") }],
+			},
+		]);
 	});
 
 	it("keeps retries and earlier requests byte-stable, renews from the actual wake, and restores the deadline after compaction", () => {

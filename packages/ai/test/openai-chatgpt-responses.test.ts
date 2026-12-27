@@ -12,12 +12,15 @@ import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import { downloadVideo, pollVideo, submitVideo } from "@oh-my-pi/pi-ai/video";
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
+import type { Context, FetchImpl, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { parseChatGPTModels } from "@oh-my-pi/pi-catalog/discovery/chatgpt";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { sse, toolEvents } from "./fixtures/openai-responses-server";
+import { toolResult } from "./helpers/tai4";
+import { captureFetch, parseTurnMetadata, requireRecord } from "./helpers/tai5";
 
 const model = getBundledModel<"openai-responses">("openai-chatgpt", "gpt-6.2-sol");
 
@@ -429,10 +432,11 @@ describe("ChatGPT registration failures", () => {
 });
 
 describe("ChatGPT subscription Responses transport", () => {
-	test("sends public Persistent reasoning with a clock and restores fixed effort on the next SIWC turn", async () => {
-		const astra = parseChatGPTModels(model.provider, {
-			models: [{ slug: "gpt-6.3-astra", visibility: "list", supported_reasoning_levels: ["high", "persistent"] }],
-		})![0]!;
+	const astra = parseChatGPTModels(model.provider, {
+		models: [{ slug: "gpt-6.3-astra", visibility: "list", supported_reasoning_levels: ["high", "persistent"] }],
+	})![0]!;
+
+	test("sends native Persistent turn metadata without hosted clocks or configuration updates and restores High", async () => {
 		const requests: Request[] = [];
 		const fetch: FetchImpl = async (url, init) => {
 			requests.push(new Request(String(url), init));
@@ -443,30 +447,163 @@ describe("ChatGPT subscription Responses transport", () => {
 			tools: [{ name: "lookup", description: "Find a record", parameters: { type: "object", properties: {} } }],
 		};
 		const session = { sessionId: "siwc-persistent", apiKey: "registered", fetch, providerSessionState: new Map() };
-		for (const reasoning of [Effort.Persistent, Effort.High]) {
+		for (const reasoning of [Effort.Persistent, Effort.High, Effort.Persistent]) {
 			const reply = await streamSimple(astra, context, { ...session, reasoning }).result();
 			expect(reply.stopReason).toBe("stop");
 			context.messages.push(reply, { role: "user", content: "continue", timestamp: 1 });
 		}
-		expect(requests).toHaveLength(2);
+		expect(requests).toHaveLength(3);
 		const request = requests[0]!;
 		expect(request.url).toBe("https://api.openai.com/v1/responses");
-		expect(request.headers.has("x-codex-turn-metadata")).toBe(false);
+		expect(request.redirect).toBe("error");
+		const header = "x-codex-turn-metadata";
 		const body = (await request.json()) as ResponseCreateParamsStreaming;
 		expect(body).toMatchObject({
 			store: false,
 			stream: true,
-			reasoning: { experimental: { persistent: { deadline: "24h" } } },
+			reasoning: { effort: "disabled", context: "all_turns" },
+			client_metadata: { [header]: request.headers.get(header) },
 		});
-		expect(body.reasoning).not.toHaveProperty("effort");
+		const first = parseTurnMetadata({ [header]: request.headers.get(header) });
+		expect(first).toMatchObject({
+			reasoning_effort: "persistent",
+			request_kind: "turn",
+			turn_id: expect.any(String),
+		});
+		expect(body.reasoning).not.toHaveProperty("experimental");
 		expect(body.tools).toContainEqual(expect.objectContaining({ type: "function", name: "lookup" }));
-		expect(body.tools?.filter(tool => tool.type === "clock")).toEqual([{ type: "clock" }]);
+		expect(body.tools).not.toContainEqual({ type: "clock" });
+		expect(body.input).not.toContainEqual(expect.objectContaining({ type: "configuration_update" }));
 		const next = (await requests[1]!.json()) as ResponseCreateParamsStreaming;
 		expect(next.reasoning).toMatchObject({ effort: "high" });
+		expect(requests[1]!.headers.has(header)).toBe(false);
+		expect(next).not.toHaveProperty("client_metadata");
+		expect(next.reasoning).not.toHaveProperty("context");
 		expect(next.reasoning).not.toHaveProperty("experimental");
 		expect(next.tools).not.toContainEqual({ type: "clock" });
 		expect(next.input).not.toContainEqual(expect.objectContaining({ type: "configuration_update" }));
 		expect(next).not.toHaveProperty("previous_response_id");
+		const resumed = parseTurnMetadata({ [header]: requests[2]!.headers.get(header) });
+		expect(resumed).toMatchObject({ reasoning_effort: "persistent", thread_id: first.thread_id });
+		expect(resumed.turn_id).not.toBe(first.turn_id);
+	});
+
+	test("separates interleaved SIWC threads and forgets only the released session's identity", async () => {
+		const fetch = captureFetch();
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const thread = async (sessionId: string) => {
+			const reply = await streamSimple(
+				astra,
+				{ messages: [{ role: "user", content: "hello", timestamp: 0 }] },
+				{
+					sessionId,
+					apiKey: "registered",
+					reasoning: Effort.Persistent,
+					providerSessionState,
+					fetch,
+				},
+			).result();
+			expect(reply.stopReason).toBe("stop");
+			const metadata = requireRecord(fetch.requests.at(-1)!.body.client_metadata, "client_metadata");
+			expect(metadata).toMatchObject({ session_id: sessionId, thread_id: expect.any(String) });
+			return metadata.thread_id;
+		};
+		const initial = await thread("first");
+		const sibling = await thread("second");
+		expect(sibling).not.toBe(initial);
+		for (const state of providerSessionState.values()) state.releaseSession?.("first");
+		expect(await thread("first")).not.toBe(initial);
+		expect(await thread("second")).toBe(sibling);
+	});
+
+	test("does not silently replace SIWC Persistent with an ordinary effort after a prior downgrade or a rejection", async () => {
+		const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+		const fetch = captureFetch(({ body }) => {
+			const { effort } = requireRecord(body.reasoning, "reasoning");
+			if (effort === "medium") return completion();
+			return Response.json(
+				{
+					error: {
+						type: "invalid_request_error",
+						param: "reasoning.effort",
+						code: "unsupported_value",
+						message: `Unsupported value: '${effort}' is not supported. Supported values are: 'low', 'medium'.`,
+					},
+				},
+				{ status: 400 },
+			);
+		});
+		const session = { sessionId: "siwc-negotiation", apiKey: "registered", providerSessionState: new Map(), fetch };
+		const send = (reasoning: Effort) => streamSimple(astra, context, { ...session, reasoning }).result();
+		expect((await send(Effort.High)).stopReason).toBe("stop");
+		expect((await send(Effort.High)).stopReason).toBe("stop");
+		expect((await send(Effort.Persistent)).stopReason).toBe("error");
+		expect(fetch.requests.map(({ body }) => requireRecord(body.reasoning, "reasoning").effort)).toEqual([
+			"high",
+			"medium",
+			"medium",
+			"disabled",
+		]);
+	});
+
+	test("keeps one SIWC turn through two tool calls, clock and renewal, and filters replayed configuration updates", async () => {
+		const fetch = captureFetch((_, index) =>
+			index < 2 ? sse(toolEvents("lookup", "{}", `resp_${index}`, `call_${index}`)) : completion(),
+		);
+		const context: Context = {
+			messages: [{ role: "user", content: "lookup", timestamp: 100 }],
+			tools: [{ name: "lookup", description: "Find a record", parameters: { type: "object", properties: {} } }],
+		};
+		const providerSessionState = new Map();
+		const send = () =>
+			streamSimple(astra, context, {
+				sessionId: "subscription-tool-chain",
+				apiKey: "registered",
+				reasoning: Effort.Persistent,
+				providerSessionState,
+				fetch,
+				onPayload(payload) {
+					const body = requireRecord(payload, "request");
+					if (Array.isArray(body.input))
+						body.input.unshift({ type: "configuration_update", reasoning: { effort: "disabled" } });
+				},
+			}).result();
+		for (const persistentControl of ["clock", "turn_budget"] as const) {
+			const reply = await send();
+			const call = reply.content.find(block => block.type === "toolCall");
+			expect(reply.stopReason).toBe("toolUse");
+			context.messages.push(reply, toolResult(call!.id, "lookup", "found"), {
+				role: "developer",
+				persistentControl,
+				content: "time",
+				timestamp: 500,
+				synthetic: true,
+			});
+		}
+		expect((await send()).stopReason).toBe("stop");
+		expect(fetch.requests).toHaveLength(3);
+		const marker = "x-codex-turn-metadata";
+		const first = fetch.requests[0]!.headers.get(marker);
+		expect(parseTurnMetadata({ [marker]: first })).toMatchObject({
+			reasoning_effort: "persistent",
+			turn_started_at_unix_ms: 100,
+		});
+		for (const { headers, body } of fetch.requests) {
+			expect(headers.get(marker)).toBe(first);
+			expect(body.client_metadata).toMatchObject({ [marker]: first });
+			expect(body.input).not.toContainEqual(expect.objectContaining({ type: "configuration_update" }));
+			expect(body).not.toHaveProperty("previous_response_id");
+		}
+		const last = fetch.requests[2]!.body.input;
+		for (const call_id of ["call_0", "call_1"]) {
+			expect(last).toContainEqual(expect.objectContaining({ type: "function_call_output", call_id }));
+		}
+		expect(last).toContainEqual(
+			expect.objectContaining({
+				role: "developer",
+				internal_chat_message_metadata_passthrough: { content_item_kinds: ["persistent_mode.turn_budget"] },
+			}),
+		);
 	});
 
 	test("uses the public SSE endpoint and omits unsupported payload fields", async () => {

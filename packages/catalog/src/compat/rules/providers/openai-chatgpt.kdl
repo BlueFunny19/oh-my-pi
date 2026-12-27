@@ -17,10 +17,15 @@ provider "openai-chatgpt" {
 		image-model #false
 	}
 
-	// Public Responses exposes Persistent separately from the fixed effort
-	// list. Only a listed Astra can opt in; this does not seed the model.
+	// Listed Astra uses the Codex Persistent wire effort and turn metadata.
+	// Subscription requests reject both hosted clocks and configuration_update.
 	models "gpt-6.3-astra" {
 		thinking-efforts "low" "medium" "high" "xhigh" "max" "persistent"
+		thinking-effort-map {
+			persistent "disabled"
+		}
+		supports-all-turns-reasoning-context #true
+		supports-configuration-update #false
 	}
 
 	// Documented subscription model, retained for offline selection.

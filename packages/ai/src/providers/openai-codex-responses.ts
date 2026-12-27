@@ -19,7 +19,6 @@ import {
 	cloneJsonTree,
 	type FetchRetry,
 	fetchWithRetry,
-	getInstallId,
 	logger,
 	readSseJson,
 	structuredCloneJSON,
@@ -65,12 +64,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
-import {
-	clearStreamingPartialJson,
-	isPerCallContextMessage,
-	kStreamingLastParseLen,
-	kStreamingPartialJson,
-} from "../utils/block-symbols";
+import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { rawSseEvent } from "../utils/sse-debug";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -105,6 +99,20 @@ import {
 	transformRequestBody,
 	withCodexRoutingFieldsFirst,
 } from "./openai-codex/request-transformer";
+import {
+	applyCodexCompatibilityHeaders,
+	type CodexCompatibilityIdentity,
+	type CodexMetadataSessionState,
+	type CodexRequestMetadata,
+	type CodexTurnStateCell,
+	createCodexCompatibilityIdentity,
+	createCodexRequestMetadata,
+	getCodexTurnStartedAtUnixMs,
+	getOrCreateCodexMetadataSessionState,
+	isCodexWithinTurnContinuation,
+	type OpenAICodexRequestKind,
+} from "./openai-codex/turn-metadata";
+export type { OpenAICodexRequestKind } from "./openai-codex/turn-metadata";
 import { applyCodexAccessPrograms, dropRejectedCodexAccessPrograms } from "./openai-codex/access-programs";
 import {
 	type CodexAcceptedSteer,
@@ -495,10 +503,6 @@ export type CodexWebSocketSessionState = {
 	stats: OpenAICodexWebSocketDebugStats;
 };
 
-interface CodexTurnStateCell {
-	value?: string;
-}
-
 export interface CodexLivePrefix {
 	readonly sessionId: string;
 	readonly root: Readonly<Record<string, unknown>>;
@@ -513,85 +517,6 @@ export interface CodexProviderSessionState extends ProviderSessionState {
 	effortControls: Map<string, OpenAIEffortControlState<ReasoningConfig["effort"]>>;
 	/** Frozen cache-defining root + encoding recorded by the last live main turn per `(baseUrl, model, session)`. */
 	livePrefixes: Map<string, CodexLivePrefix>;
-}
-
-/** Request classification encoded in Codex turn metadata. */
-export type OpenAICodexRequestKind = "turn" | "prewarm" | "compaction";
-
-interface CodexMetadataSessionState {
-	sessionId: string;
-	threadId: string;
-	windowId: string;
-	turnId?: string;
-	turnStartedAtUnixMs?: number;
-	compactionOperationId?: string;
-	reuseTurnForNextRequest?: boolean;
-	turnStates: Map<string, CodexTurnStateCell>;
-}
-
-interface CodexCompatibilityIdentity {
-	installationId: string;
-	sessionId: string;
-	/**
-	 * Session the backend derives prompt-cache affinity from, sent in every
-	 * session header: the inherited route for a fork or side request
-	 * (`resolveCacheAffinitySessionId`), else `sessionId`. Turn metadata keeps `sessionId`.
-	 */
-	affinitySessionId?: string;
-	threadId: string;
-	windowId: string;
-	turnMetadataJson?: string;
-}
-
-interface CodexRequestMetadata extends CodexCompatibilityIdentity {
-	turnId: string;
-	turnMetadataJson: string;
-	clientMetadata: Record<string, string>;
-}
-
-const CODEX_RESERVED_METADATA_KEYS: Record<string, true> = {
-	installation_id: true,
-	[OPENAI_HEADERS.INSTALLATION_ID]: true,
-	session_id: true,
-	thread_id: true,
-	turn_id: true,
-	window_id: true,
-	[OPENAI_HEADERS.WINDOW_ID]: true,
-	[OPENAI_HEADERS.TURN_METADATA]: true,
-	[OPENAI_HEADERS.PARENT_THREAD_ID]: true,
-	[OPENAI_HEADERS.SUBAGENT]: true,
-	request_kind: true,
-	reasoning_effort: true,
-	compaction: true,
-	turn_started_at_unix_ms: true,
-	forked_from_thread_id: true,
-	parent_thread_id: true,
-	parent_turn_id: true,
-	subagent_kind: true,
-	thread_source: true,
-	sandbox: true,
-	workspaces: true,
-};
-
-function createCodexMetadataSessionState(sessionId: string): CodexMetadataSessionState {
-	return {
-		sessionId,
-		threadId: crypto.randomUUID(),
-		windowId: crypto.randomUUID(),
-		turnStates: new Map(),
-	};
-}
-
-function getOrCreateCodexMetadataSessionState(
-	sessionId: string,
-	providerState: CodexProviderSessionState | undefined,
-): CodexMetadataSessionState {
-	if (!providerState) return createCodexMetadataSessionState(sessionId);
-	const existing = providerState.metadataSessions.get(sessionId);
-	if (existing) return existing;
-	const created = createCodexMetadataSessionState(sessionId);
-	providerState.metadataSessions.set(sessionId, created);
-	return created;
 }
 
 function getOrCreateCodexTurnState(
@@ -621,15 +546,6 @@ function clearCodexTurnStatesForNewTurn(
 	if (startNewTurn && compaction?.phase !== "standalone_turn") session.turnStates.clear();
 }
 
-function createCodexCompatibilityIdentity(session: CodexMetadataSessionState): CodexCompatibilityIdentity {
-	return {
-		installationId: getInstallId(),
-		sessionId: session.sessionId,
-		threadId: session.threadId,
-		windowId: session.windowId,
-	};
-}
-
 function resolveCodexStartNewTurn(
 	session: CodexMetadataSessionState,
 	requestKind: OpenAICodexRequestKind,
@@ -650,96 +566,6 @@ function resolveCodexStartNewTurn(
 	if (startsNewOperation) session.reuseTurnForNextRequest = false;
 	session.compactionOperationId = compaction.operationId;
 	return override ?? (compaction.phase !== "mid_turn" && startsNewOperation);
-}
-
-function toAsciiJsonString(value: Record<string, unknown>): string {
-	return JSON.stringify(value).replace(
-		/[\x7f-\uffff]/g,
-		char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
-	);
-}
-
-function createCodexRequestMetadata(
-	session: CodexMetadataSessionState,
-	requestKind: OpenAICodexRequestKind,
-	options: {
-		startNewTurn: boolean;
-		persistent?: boolean;
-		turnStartedAtUnixMs?: number;
-		clientMetadata?: Readonly<Record<string, string>>;
-		parentTurnId?: string;
-		compaction?: CodexCompactionRequestContext;
-		affinitySessionId?: string;
-	},
-): CodexRequestMetadata {
-	if (options.startNewTurn || !session.turnId) {
-		session.turnId = crypto.randomUUID();
-		session.turnStartedAtUnixMs = options.turnStartedAtUnixMs;
-	}
-	const identity = createCodexCompatibilityIdentity(session);
-	// codex-rs `set_parent_turn_id` ignores blank values; keep the original
-	// spelling when non-blank.
-	const parentTurnId = options.parentTurnId?.trim() ? options.parentTurnId : undefined;
-	const extra: Record<string, string> = {};
-	const callerMetadata = options.clientMetadata;
-	if (callerMetadata) {
-		for (const key in callerMetadata) {
-			if (!CODEX_RESERVED_METADATA_KEYS[key]) extra[key] = callerMetadata[key];
-		}
-	}
-	const turnMetadata: Record<string, unknown> = {
-		installation_id: identity.installationId,
-		session_id: identity.sessionId,
-		thread_id: identity.threadId,
-		turn_id: session.turnId,
-		window_id: identity.windowId,
-		request_kind: requestKind,
-	};
-	if (parentTurnId) turnMetadata.parent_turn_id = parentTurnId;
-	if (options.persistent) turnMetadata.reasoning_effort = "persistent";
-	if (options.compaction) {
-		turnMetadata.compaction = {
-			trigger: options.compaction.trigger,
-			reason: options.compaction.reason,
-			implementation: options.compaction.implementation,
-			phase: options.compaction.phase,
-			strategy: options.compaction.strategy,
-		};
-	}
-	if (session.turnStartedAtUnixMs !== undefined) {
-		turnMetadata.turn_started_at_unix_ms = session.turnStartedAtUnixMs;
-	}
-	for (const key in extra) turnMetadata[key] = extra[key];
-	const turnMetadataJson = toAsciiJsonString(turnMetadata);
-	const clientMetadata: Record<string, string> = {
-		[OPENAI_HEADERS.INSTALLATION_ID]: identity.installationId,
-		session_id: identity.sessionId,
-		thread_id: identity.threadId,
-		[OPENAI_HEADERS.WINDOW_ID]: identity.windowId,
-		turn_id: session.turnId,
-	};
-	// Both projections, mirroring codex-rs `CodexResponsesMetadata::to_client_metadata`:
-	// the flat key above/below AND the field inside the turn-metadata JSON.
-	if (parentTurnId) clientMetadata.parent_turn_id = parentTurnId;
-	clientMetadata[OPENAI_HEADERS.TURN_METADATA] = turnMetadataJson;
-	return {
-		...identity,
-		affinitySessionId: options.affinitySessionId,
-		turnId: session.turnId,
-		turnMetadataJson,
-		clientMetadata,
-	};
-}
-
-function applyCodexCompatibilityHeaders(headers: Headers, metadata: CodexCompatibilityIdentity): void {
-	headers.set(OPENAI_HEADERS.SESSION_ID, metadata.affinitySessionId ?? metadata.sessionId);
-	headers.set(OPENAI_HEADERS.THREAD_ID, metadata.threadId);
-	headers.set(OPENAI_HEADERS.WINDOW_ID, metadata.windowId);
-	if (metadata.turnMetadataJson) {
-		headers.set(OPENAI_HEADERS.TURN_METADATA, metadata.turnMetadataJson);
-	} else {
-		headers.delete(OPENAI_HEADERS.TURN_METADATA);
-	}
 }
 
 /**
@@ -2106,32 +1932,6 @@ async function openCodexWebSocketTransport(
 		releaseReservation();
 		throw error;
 	}
-}
-
-function getCodexTurnStartedAtUnixMs(context: Context): number {
-	for (let i = context.messages.length - 1; i >= 0; i--) {
-		const message = context.messages[i];
-		if (message?.role === "user" && Number.isFinite(message.timestamp)) {
-			return Math.trunc(message.timestamp);
-		}
-	}
-	return Date.now();
-}
-
-/**
- * A tool result can be followed by Persistent controls and per-call
- * reminders. Neither starts a new turn.
- * Mirrors codex-rs, which scopes `x-codex-turn-state` to a single turn and
- * clears it when the next one begins.
- */
-function isCodexWithinTurnContinuation(context: Context): boolean {
-	for (let i = context.messages.length - 1; i >= 0; i--) {
-		const message = context.messages[i];
-		if (message?.role === "toolResult") continue;
-		if (message?.role === "developer" && (message.persistentControl || isPerCallContextMessage(message))) continue;
-		return message?.role === "assistant";
-	}
-	return false;
 }
 
 /** An observer enables raw wire capture, so leave it absent unless the caller wants those frames. */

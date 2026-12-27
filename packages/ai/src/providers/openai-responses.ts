@@ -1,6 +1,6 @@
 import { resolveCatalogPolicy, resolveCredentialProviderPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
@@ -95,6 +95,16 @@ import {
 import { markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { OpenAIResponsesRequestRejection } from "./openai-request-error";
+import { mergeHeaders } from "./anthropic-headers";
+import {
+	applyCodexCompatibilityHeaders,
+	type CodexMetadataSessionState,
+	type CodexRequestMetadata,
+	createCodexRequestMetadata,
+	getCodexTurnStartedAtUnixMs,
+	getOrCreateCodexMetadataSessionState,
+	isCodexWithinTurnContinuation,
+} from "./openai-codex/turn-metadata";
 import type {
 	Tool as OpenAITool,
 	ReasoningEffort,
@@ -248,6 +258,10 @@ function enforceResponsesDeploymentPolicy(
 	params: OpenAIResponsesSamplingParams,
 	policy: Readonly<Record<string, unknown>>,
 ): void {
+	// Replayed items and payload hooks can reintroduce a rejected update after request construction.
+	if (policy.responsesBearerBaseUrl && policy.responsesStableEffort === false && Array.isArray(params.input)) {
+		params.input = params.input.filter(item => item?.type !== "configuration_update");
+	}
 	if (policy.responsesStatelessOnly === true) {
 		params.store = false;
 		delete params.previous_response_id;
@@ -512,6 +526,8 @@ export interface OpenAIResponsesProviderSessionState
 	closeCount: number;
 	/** Stateful `previous_response_id` chain baselines, keyed by baseUrl/model/session. */
 	chains: Map<string, OpenAIResponsesChainState>;
+	/** Persistent identities stay scoped to this Responses provider, separate from Codex sessions. */
+	metadataSessions: Map<string, CodexMetadataSessionState>;
 	/** `configuration_update` effort baselines, keyed by baseUrl/model/session. */
 	effortControls: Map<string, OpenAIEffortControlState<ResponsesStableEffort>>;
 	/** Model scopes whose endpoint rejected `additional_tools` items: they redeclare their tools instead. */
@@ -572,6 +588,7 @@ function createOpenAIResponsesProviderSessionState(
 		nativeHistoryReplayWarmed: !model.compat.connectionBoundNativeHistory,
 		closeCount: 0,
 		chains: new Map(),
+		metadataSessions: new Map(),
 		effortControls: new Map(),
 		additionalToolsRejected: new Set(),
 		releaseSession: sessionId => {
@@ -580,6 +597,7 @@ function createOpenAIResponsesProviderSessionState(
 			for (const [key, chain] of state.chains) {
 				if (chain.sessionId === normalizedSessionId) state.chains.delete(key);
 			}
+			state.metadataSessions.delete(normalizedSessionId);
 			releaseOpenAIEffortControlSession(state.effortControls, normalizedSessionId);
 			state.transports?.releaseSession(normalizedSessionId);
 		},
@@ -587,6 +605,7 @@ function createOpenAIResponsesProviderSessionState(
 			state.nativeHistoryReplayWarmed = false;
 			state.closeCount++;
 			state.chains.clear();
+			state.metadataSessions.clear();
 			state.effortControls.clear();
 			state.transports?.close();
 			state.transports = undefined;
@@ -764,6 +783,8 @@ type ResponsesTransport = "websocket" | "sse";
 
 interface ResponsesAttemptContext {
 	mode: ResponsesTransport | undefined;
+	/** Reuse the same turn across transport retries and request repairs. */
+	persistentTurn?: CodexRequestMetadata;
 	/** Set once the server refused replayed encrypted reasoning; later attempts build without it. */
 	dropEncryptedReasoning: boolean;
 	/**
@@ -863,20 +884,26 @@ const streamOpenAIResponsesOnce = (
 			if (bearerBaseUrl && (!apiKey || apiKey === NO_AUTH_SENTINEL || apiKey.startsWith("sk-"))) {
 				throw new AIError.MissingApiKeyError(model.provider, `Run /login ${model.provider} to sign in.`);
 			}
-			const { headers, copilotPremiumRequests, baseUrl, copilotCacheKey, copilotCacheSnapshot } =
-				resolveOpenAIRequestSetup(model, {
-					apiKey,
-					serviceTier: options?.serviceTier,
-					extraHeaders: options?.headers,
-					initiatorOverride: options?.initiatorOverride,
-					messages: context.messages,
-					sessionId: options?.sessionId ?? routingSessionId,
-					promptCacheSessionId,
-					// The family affinity key rides only an explicit prompt-cache
-					// identity; the sessionId-derived cache-id fallback never does.
-					promptCacheAffinityKey: options?.promptCacheKey ? promptCacheSessionId : undefined,
-					affinitySessionId: resolveCacheAffinitySessionId(options),
-				});
+			const {
+				headers: requestHeaders,
+				copilotPremiumRequests,
+				baseUrl,
+				copilotCacheKey,
+				copilotCacheSnapshot,
+			} = resolveOpenAIRequestSetup(model, {
+				apiKey,
+				serviceTier: options?.serviceTier,
+				extraHeaders: options?.headers,
+				initiatorOverride: options?.initiatorOverride,
+				messages: context.messages,
+				sessionId: options?.sessionId ?? routingSessionId,
+				promptCacheSessionId,
+				// The family affinity key rides only an explicit prompt-cache
+				// identity; the sessionId-derived cache-id fallback never does.
+				promptCacheAffinityKey: options?.promptCacheKey ? promptCacheSessionId : undefined,
+				affinitySessionId: resolveCacheAffinitySessionId(options),
+			});
+			let headers = requestHeaders;
 			const premiumRequestsTotal = copilotPremiumRequests;
 			const providerSessionState = (attemptContext.providerSessionState ??= getOpenAIResponsesProviderSessionState(
 				model,
@@ -987,7 +1014,7 @@ const streamOpenAIResponsesOnce = (
 				const requestReasoningEffortFallback = requestReasoningEffortFallbacks.has(fallbackKey)
 					? requestReasoningEffortFallbacks.get(fallbackKey)
 					: getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey);
-				if (requestReasoningEffortFallback !== undefined) {
+				if (!attemptContext.persistentTurn && requestReasoningEffortFallback !== undefined) {
 					applyOpenAIReasoningEffortFallback(requestParams, requestReasoningEffortFallback);
 				}
 				return fallbackKey;
@@ -1035,6 +1062,25 @@ const streamOpenAIResponsesOnce = (
 					additionalToolsRejected,
 				);
 				const { params, trailingScaffoldingItems } = builtParams;
+				if (bearerBaseUrl && options?.reasoning === Effort.Persistent && params.reasoning?.effort === "disabled") {
+					if (!attemptContext.persistentTurn) {
+						const sessionId = normalizeOpenAIPromptCacheKey(options.sessionId);
+						const session = getOrCreateCodexMetadataSessionState(
+							sessionId ?? crypto.randomUUID(),
+							sessionId ? providerSessionState : undefined,
+						);
+						attemptContext.persistentTurn = createCodexRequestMetadata(session, "turn", {
+							persistent: true,
+							startNewTurn: !isCodexWithinTurnContinuation(context),
+							turnStartedAtUnixMs: getCodexTurnStartedAtUnixMs(context),
+							affinitySessionId: normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options)),
+						});
+					}
+					const turnHeaders = new Headers();
+					applyCodexCompatibilityHeaders(turnHeaders, attemptContext.persistentTurn);
+					headers = mergeHeaders(headers, Object.fromEntries(turnHeaders));
+					params.client_metadata = { ...attemptContext.persistentTurn.clientMetadata };
+				}
 				wireToolNames = builtParams.toolNamesByWire;
 				recordResponsesToolControls(output, builtParams.responsesToolControls);
 				if (chainState && !chainState.disabled) params.store = true;
@@ -1310,7 +1356,10 @@ const streamOpenAIResponsesOnce = (
 								throw error;
 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 							const reasoningEffortFallback =
-								activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
+								!attemptContext.persistentTurn &&
+								activeReasoningEffortFallbackKey &&
+								activeRequestParams &&
+								!requestSignal.aborted
 									? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, activeRequestParams, {
 											explicitDisable:
 												options?.forceReasoningOff === true || options?.disableReasoning === true,
@@ -2317,7 +2366,7 @@ function applyResponsesStableEffort(
 	const reasoning = params.reasoning;
 	if (!reasoning || !("effort" in reasoning)) return;
 	const effort = reasoning.effort;
-	if (effort === undefined || effort === null || effort === "none") return;
+	if (effort === undefined || effort === null || effort === "none" || effort === "disabled") return;
 	const sessionId = getOpenAIResponsesRoutingSessionId(options);
 	if (!sessionId) return;
 	const fallbackBaseUrl = (model.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");

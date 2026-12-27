@@ -9,6 +9,7 @@ import {
 	responsesToolCallKind,
 	responsesToolOutputKind,
 } from "../openai-shared";
+import { codexPersistentMessageMetadata, codexPersistentWireEffort } from "./turn-metadata";
 
 /** Reasoning replay scope for the Codex Responses API (`reasoning.context`). */
 export type CodexReasoningContext = "auto" | "current_turn" | "all_turns";
@@ -150,13 +151,7 @@ export function lowestCodexWireEffort(model: Model<"openai-codex-responses">): R
  * silently sending a different tier.
  */
 function codexWireEffort(model: Model<"openai-codex-responses">, effort: Effort): ReasoningConfig["effort"] {
-	if (effort === Effort.Persistent) {
-		const mapped = model.thinking?.effortMap?.[effort];
-		if (mapped !== "disabled") {
-			throw new Error(`Missing persistent reasoning mapping for ${model.provider}/${model.id}`);
-		}
-		return mapped;
-	}
+	if (effort === Effort.Persistent) return codexPersistentWireEffort(model);
 	const mapped = mapOpenAIReasoningEffort(model, model.compat, effort);
 	switch (mapped) {
 		case "none":
@@ -213,12 +208,10 @@ function filterInput(input: InputItem[] | undefined): InputItem[] | undefined {
 					? "drop-id"
 					: "preserve",
 			);
-			if (!sanitized[CODEX_PERSISTENT_KIND]) return sanitized;
-			const { [CODEX_PERSISTENT_KIND]: kind, ...message } = sanitized;
-			return {
-				...message,
-				internal_chat_message_metadata_passthrough: { content_item_kinds: [`persistent_mode.${kind}`] },
-			};
+			const kind = sanitized[CODEX_PERSISTENT_KIND];
+			if (!kind) return sanitized;
+			const { [CODEX_PERSISTENT_KIND]: _, ...message } = sanitized;
+			return { ...message, ...codexPersistentMessageMetadata(kind) };
 		});
 }
 

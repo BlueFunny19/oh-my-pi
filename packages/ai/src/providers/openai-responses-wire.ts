@@ -2112,6 +2112,7 @@ export type ResponseCreateParams = ResponseCreateParamsNonStreaming | ResponseCr
 
 export interface ResponseCreateParamsBase {
 	background?: boolean | null;
+	client_metadata?: Record<string, string>;
 	context_management?: Array<ResponseCreateParams.ContextManagement> | null;
 	conversation?: string | ResponseConversationParam | null;
 	include?: Array<ResponseIncludable> | null;
@@ -2285,7 +2286,8 @@ export type Metadata = {
 };
 
 export interface Reasoning {
-	effort?: ReasoningEffort | null;
+	effort?: ReasoningEffort | "disabled" | null;
+	context?: "all_turns";
 	experimental?: { persistent: { deadline: "24h" } };
 	mode?: "pro" | null;
 	generate_summary?: "auto" | "concise" | "detailed" | null;
