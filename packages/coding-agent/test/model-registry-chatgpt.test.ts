@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import {
 	clearChatGPTRegistration,
 	saveChatGPTRegistration,
@@ -306,6 +307,57 @@ test("a 401 arriving after a registration switch cannot refresh either account o
 	expect(requests).toEqual(["Bearer access-first", "Bearer access-second"]);
 	expect(refreshed).toEqual([]);
 	expect(ids(models)).toEqual(["new-default"]);
+});
+
+test("a temporary login outage retains the roster without asking for reauthorization or exposing the token", async () => {
+	const models = registry(async () => Response.json({ models: [listed("known")] }));
+	await models.refreshProvider(provider, "online");
+	const refresh = spyOn(auth.oauth, "access").mockRejectedValueOnce(
+		new OAuthRefreshUnavailableError(provider, new Error("Bearer private credential")),
+	);
+	try {
+		await models.refreshProvider(provider, "online");
+		const outage = models.getProviderDiscoveryState(provider);
+		expect(outage?.error).toContain("temporarily unavailable");
+		expect(outage?.error).not.toMatch(/private credential|\/login/);
+		expect(ids(models)).toEqual(["known"]);
+	} finally {
+		refresh.mockRestore();
+	}
+});
+
+test("admission diagnostics stay with the selected registration and retain its last usable list", async () => {
+	const responses = [
+		Response.json({ models: [listed("known")] }),
+		Response.json(
+			{ detail: "chatpass_v2_scope_not_authorized" },
+			{ status: 401, headers: { "x-request-id": "req_grant" } },
+		),
+		Response.json(
+			{ detail: { code: "subscription_sharing_usage_limit_exceeded", message: "private account details" } },
+			{ status: 429 },
+		),
+		Response.json({ models: [listed("new")] }),
+	];
+	const models = registry(async () => responses.shift()!);
+	await models.refreshProvider(provider, "online");
+	await models.refreshProvider(provider, "online");
+	const denied = models.getProviderDiscoveryState(provider);
+	expect(denied?.error).toContain("chatpass_v2_scope_not_authorized");
+	expect(denied?.error).toContain("req_grant");
+	expect(refreshed).toEqual([]);
+	expect(ids(models)).toEqual(["known"]);
+	await models.refreshProvider(provider, "online");
+	const limited = models.getProviderDiscoveryState(provider);
+	expect(limited?.error).toContain("https://chatgpt.com/settings/usage");
+	expect(limited?.error).not.toContain("private account details");
+	expect(ids(models)).toEqual(["known"]);
+	await selectChatGPTRegistration(second);
+	expect(models.getProviderDiscoveryState(provider)?.error).toBeUndefined();
+	await models.refreshProvider(provider, "online");
+	expect(ids(models)).toEqual(["new"]);
+	await selectChatGPTRegistration(first);
+	expect(models.getProviderDiscoveryState(provider)?.error).toBe(limited?.error);
 });
 
 test("a terminal grant error and a redirect never initiate credential recovery or another request", async () => {

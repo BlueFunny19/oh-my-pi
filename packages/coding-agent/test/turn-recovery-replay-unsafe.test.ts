@@ -446,6 +446,25 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			},
 		);
 
+		it("does not schedule a fallback, guess a reset or park a ChatGPT registration on an app-specific cap", async () => {
+			const subscription = bundled("openai-chatgpt", "gpt-6.2-sol");
+			const { recovery, delays } = quotaHost(subscription);
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const failed = msg(
+				[],
+				{
+					errorCode: "subscription_sharing_usage_limit_exceeded",
+					errorStatus: 429,
+					errorMessage: "ChatGPT usage limit reached",
+				},
+				subscription,
+			);
+			expect(recovery.isRetryableError(failed)).toBe(false);
+			expect(await recovery.recordUsageLimitOutcome(failed)).toBe(false);
+			expect(mark).not.toHaveBeenCalled();
+			expect(delays).toEqual([]);
+		});
+
 		it("still attributes a same-provider quota error to the current provider", async () => {
 			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
 			const failed = msg([], {

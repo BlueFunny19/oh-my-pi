@@ -1,6 +1,7 @@
 import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { isTransientErrnoCode, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils/fetch-retry";
 import type { Api, AssistantMessage, Usage } from "../types";
+import { registrationErrorRule } from "./registration";
 import { AwsCredentialsError } from "./aws";
 import {
 	AnthropicConnectionError,
@@ -1279,6 +1280,7 @@ export function isGitHubCopilotPolicyDenial(
 export function classifyMessage(message: {
 	api?: Api;
 	provider?: string;
+	errorCode?: string;
 	model?: string;
 	errorId?: number;
 	errorMessage?: string;
@@ -1292,6 +1294,27 @@ export function classifyMessage(message: {
 		return id;
 	}
 	const existingId = message.errorId;
+	// A documented denial is stronger evidence than an ambiguous HTTP status
+	// or incidental words in the service's display message, even on replay.
+	const registration = registrationErrorRule(message.provider, message.errorCode);
+	if (registration) {
+		switch (registration.kind) {
+			case "quota":
+				message.errorId = create(Flag.UsageLimit, Flag.RetriesExhausted);
+				break;
+			case "auth":
+				message.errorId = create(Flag.AuthFailed);
+				break;
+			case "request":
+				message.errorId = message.errorStatus ?? 0;
+				break;
+			case "rate-limit":
+			case "unavailable":
+				message.errorId = create(Flag.Transient, is(existingId, Flag.RetriesExhausted) ? Flag.RetriesExhausted : 0);
+				break;
+		}
+		return message.errorId;
+	}
 	const currentStatus = message.errorStatus ?? statusFromId(existingId);
 	const existingOverflowOnly =
 		existingId !== undefined && is(existingId, Flag.ContextOverflow) && !is(existingId, Flag.PayloadRejected);

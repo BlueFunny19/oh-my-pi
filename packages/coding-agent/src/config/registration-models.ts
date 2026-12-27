@@ -1,4 +1,12 @@
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import {
+	MAX_REGISTRATION_ERROR_BYTES,
+	MissingApiKeyError,
+	OAuthError,
+	OAuthRefreshUnavailableError,
+	registrationAccessError,
+	RegistrationError,
+} from "@oh-my-pi/pi-ai/error";
 import { authPolicyFor, authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import { parseChatGPTModels } from "@oh-my-pi/pi-catalog/discovery/chatgpt";
 import { readModelCache, writeModelCacheAsync } from "@oh-my-pi/pi-catalog/model-cache";
@@ -8,7 +16,6 @@ import {
 	type ModelRefreshStrategy,
 } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
-import { isRecord } from "@oh-my-pi/pi-utils";
 import { readBoundedJson } from "@oh-my-pi/pi-utils/bounded-json";
 import type { AuthStorage } from "../session/auth-storage";
 import {
@@ -36,13 +43,6 @@ interface SelectedRegistration {
 	sessionId?: string;
 	credentialId: number;
 	pinned: boolean;
-}
-
-async function terminalFailure(response: Response, codes: readonly string[]): Promise<boolean> {
-	const body = await readBoundedJson(response, 64 * 1024).catch(() => undefined);
-	if (!isRecord(body)) return false;
-	const error = isRecord(body.error) ? body.error : body;
-	return typeof error.code === "string" && codes.includes(error.code);
 }
 
 /**
@@ -215,8 +215,15 @@ export class RegistrationModelCatalogs {
 				signal,
 				headers: { Authorization: `Bearer ${access.accessToken}`, Accept: "application/json" },
 			});
-			if (!response.redirected && response.status === 401 && attempt === 0) {
-				if (await terminalFailure(response, policy.registrationTerminalErrors ?? [])) return undefined;
+			if (!response.redirected && response.status >= 400) {
+				const body = await readBoundedJson(response, MAX_REGISTRATION_ERROR_BYTES).catch(() => undefined);
+				const failure = new RegistrationError(provider, body, {
+					status: response.status,
+					headers: response.headers,
+					accessToken: access.accessToken,
+					discovery: true,
+				});
+				if (response.status !== 401 || attempt !== 0 || failure.code) throw failure;
 				rejectedAccessToken = access.accessToken;
 				continue;
 			}
@@ -233,9 +240,19 @@ export class RegistrationModelCatalogs {
 		const { provider, key } = selected;
 		// Error bodies can describe an account or repeat a bearer. Publish only
 		// a local diagnostic and retain this registration's last good list.
+		let diagnostic: string | undefined;
 		const models = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, signal =>
 			this.#fetchModels(selected, signal),
-		).catch(() => undefined);
+		).catch((error: unknown) => {
+			if (error instanceof RegistrationError) diagnostic = error.message;
+			else if (
+				error instanceof MissingApiKeyError ||
+				error instanceof OAuthError ||
+				error instanceof OAuthRefreshUnavailableError
+			)
+				diagnostic = registrationAccessError(provider, error).message;
+			return undefined;
+		});
 		if (!this.#current(selected)) return false;
 		if (!models) {
 			this.#catalogs.set(key, {
@@ -248,7 +265,7 @@ export class RegistrationModelCatalogs {
 					optional: true,
 					models: previous?.state.models ?? [],
 					fetchedAt: previous?.state.fetchedAt,
-					error: "Could not refresh the selected account's model list.",
+					error: diagnostic ?? "Could not refresh the selected account's model list.",
 				},
 			});
 			return true;

@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { embed } from "@oh-my-pi/pi-ai/embeddings";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { generateHostedImage, generateImage } from "@oh-my-pi/pi-ai/images";
 import { createNativeJudge } from "@oh-my-pi/pi-ai/judgment/native";
 import { DeltaTunnelSessions } from "@oh-my-pi/pi-ai/providers/delta-tunnel-session";
@@ -10,7 +11,7 @@ import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import { downloadVideo, pollVideo, submitVideo } from "@oh-my-pi/pi-ai/video";
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -40,6 +41,389 @@ function completion(): Response {
 		headers: { "content-type": "text/event-stream" },
 	});
 }
+
+describe("ChatGPT registration failures", () => {
+	const context: Context = { messages: [{ role: "user", content: "private conversation", timestamp: 0 }] };
+	const usageUrl = "https://chatgpt.com/settings/usage";
+
+	test("a temporary token failure surfaces a retryable error without forwarding the resolver's cause", async () => {
+		const failure = await streamSimple(model, context, {
+			apiKey: () => {
+				throw new AIError.OAuthRefreshUnavailableError(model.provider, new Error("access_token=hidden"));
+			},
+		})
+			.result()
+			.catch((error: unknown) => error);
+		expect(AIError.is(AIError.classify(failure), AIError.Flag.Transient)).toBe(true);
+		expect(AIError.is(AIError.classify(failure), AIError.Flag.AuthFailed)).toBe(false);
+		expect(String(failure)).not.toContain("hidden");
+		expect(failure).not.toHaveProperty("cause");
+	});
+
+	test("cancelled credential resolution remains a cancellation, without demanding a new login", async () => {
+		const request = streamSimple(model, context, {
+			apiKey: () => {
+				throw new AIError.LoginCancelledError("hidden");
+			},
+		});
+		await expect(request.result()).rejects.toBeInstanceOf(AIError.LoginCancelledError);
+	});
+
+	test("an oversized rejection stops reading and preserves the request ID without echoing the body", async () => {
+		let cancelled = false;
+		const result = await streamOpenAIResponses(model, context, {
+			apiKey: "registered",
+			fetch: async () =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode("private body".repeat(10_000)));
+						},
+						cancel() {
+							cancelled = true;
+						},
+					}),
+					{ status: 403, headers: { "request-id": "req_large" } },
+				),
+		}).result();
+		expect(cancelled).toBe(true);
+		expect(result).toMatchObject({ stopReason: "error", errorStatus: 403, requestId: "req_large" });
+		expect(result.errorMessage).not.toContain("private body");
+	});
+
+	test("a usage cap stops HTTP and credential retries, with one usage link and no request dump", async () => {
+		const keys: boolean[] = [];
+		let calls = 0;
+		const code = "subscription_sharing_usage_limit_exceeded";
+		const result = await streamSimple(model, context, {
+			apiKey: ctx => {
+				keys.push(ctx.lastChance);
+				return ctx.lastChance ? "other-account" : "pinned-bearer";
+			},
+			fetch: async () => {
+				calls++;
+				if (calls > 1) return completion();
+				return Response.json(
+					{ error: { code, message: "Bad access_token pinned-bearer" } },
+					{
+						status: 429,
+						headers: { "x-request-id": "req_limit", "retry-after-ms": "1" },
+					},
+				);
+			},
+		}).result();
+		expect(calls).toBe(1);
+		expect(keys).toEqual([false]);
+		expect(result).toMatchObject({ stopReason: "error", errorCode: code, errorStatus: 429, requestId: "req_limit" });
+		expect(AIError.is(AIError.classifyMessage(result), AIError.Flag.UsageLimit)).toBe(true);
+		expect(AIError.retriable(result.errorId)).toBe(false);
+		expect(result.errorMessage?.split(usageUrl)).toHaveLength(2);
+		expect(JSON.stringify(result)).not.toMatch(/access_token|pinned-bearer|private conversation/);
+	});
+
+	test.each([
+		{
+			status: 401,
+			body: { detail: "subscription_sharing_invalid_user" },
+			code: "subscription_sharing_invalid_user",
+			auth: true,
+		},
+		{
+			status: 403,
+			body: {
+				detail: {
+					code: "subscription_sharing_user_not_eligible",
+					message: "ChatGPT workspace policy denies access",
+				},
+			},
+			code: "subscription_sharing_user_not_eligible",
+			auth: true,
+		},
+		{
+			status: 403,
+			body: { code: "subscription_sharing_route_not_supported", detail: "Bearer hidden" },
+			code: "subscription_sharing_route_not_supported",
+			auth: false,
+		},
+		{
+			status: 401,
+			body: { error: { code: "chatpass_v2_invalid_authorization_context", message: "refresh_token=hidden" } },
+			code: "chatpass_v2_invalid_authorization_context",
+			auth: true,
+		},
+	])("a recognized $code refusal does not ask for a new credential", async ({ status, body, code, auth }) => {
+		let resolutions = 0;
+		const result = await streamSimple(model, context, {
+			apiKey: () => `account-${++resolutions}`,
+			fetch: async () => Response.json(body, { status }),
+		}).result();
+		expect(resolutions).toBe(1);
+		expect(result).toMatchObject({ stopReason: "error", errorCode: code, errorStatus: status });
+		const id = AIError.classifyMessage(result);
+		expect(AIError.is(id, AIError.Flag.AuthFailed)).toBe(auth);
+		expect(AIError.retriable(id)).toBe(false);
+		expect(result.errorMessage).not.toMatch(/hidden|refresh_token/);
+		if (code === "subscription_sharing_user_not_eligible")
+			expect(result.errorMessage).toContain("workspace policy denies access");
+	});
+
+	test("a plain expired token still recovers once with the refreshed bearer", async () => {
+		const sent: (string | null)[] = [];
+		const result = await streamSimple(model, context, {
+			apiKey: ctx => (ctx.lastChance ? "sibling" : ctx.error ? "fresh" : "stale"),
+			fetch: async (_input, init) => {
+				sent.push(new Headers(init?.headers).get("authorization"));
+				return sent.length === 1 ? Response.json({ error: { code: "expired" } }, { status: 401 }) : completion();
+			},
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(sent).toEqual(["Bearer stale", "Bearer fresh"]);
+	});
+
+	test("an unclassified 401 that survives refresh cannot ask a custom resolver for a sibling", async () => {
+		const keys: boolean[] = [];
+		const sent: (string | null)[] = [];
+		const result = await streamSimple(model, context, {
+			apiKey: ctx => {
+				keys.push(ctx.lastChance);
+				return ctx.lastChance ? "sibling" : ctx.error ? "fresh" : "stale";
+			},
+			fetch: async (_input, init) => {
+				sent.push(new Headers(init?.headers).get("authorization"));
+				return Response.json({ detail: "Bad access_token hidden" }, { status: 401 });
+			},
+		}).result();
+		expect(keys).toEqual([false, false]);
+		expect(sent).toEqual(["Bearer stale", "Bearer fresh"]);
+		expect(result.errorStatus).toBe(401);
+		expect(result.errorMessage).not.toContain("hidden");
+		expect(AIError.is(result.errorId, AIError.Flag.AuthFailed)).toBe(true);
+	});
+
+	test("a refreshed key from a different credential row cannot receive a replay", async () => {
+		const sent: (string | null)[] = [];
+		const result = await streamSimple(model, context, {
+			apiKey: ctx =>
+				ctx.error ? { apiKey: "sibling", credentialId: 42 } : { apiKey: "original", credentialId: 21 },
+			fetch: async (_input, init) => {
+				sent.push(new Headers(init?.headers).get("authorization"));
+				return Response.json({ error: { code: "expired" } }, { status: 401 });
+			},
+		}).result();
+		expect(sent).toEqual(["Bearer original"]);
+		expect(result.credentialId).toBe(21);
+	});
+
+	test.each([false, true])(
+		"preserves reasoning negotiation unless the subscription denied the capability (denied: %p)",
+		async denied => {
+			const attempts: string[] = [];
+			const result = await streamOpenAIResponses(model, context, {
+				apiKey: "registered",
+				reasoning: "high",
+				fetch: async (_input, init) => {
+					const body = JSON.parse(String(init?.body)) as { reasoning?: { effort?: string } };
+					attempts.push(body.reasoning?.effort ?? "none");
+					if (attempts.length > 1) return completion();
+					return Response.json(
+						{
+							error: {
+								type: "invalid_request_error",
+								param: "reasoning.effort",
+								code: denied ? "subscription_sharing_unsupported_capability" : "unsupported_value",
+								message: "Unsupported value: 'high' is not supported. Supported values are: 'low', 'medium'.",
+							},
+						},
+						{ status: 400 },
+					);
+				},
+			}).result();
+			expect(attempts).toEqual(denied ? ["high"] : ["high", "medium"]);
+			expect(result.stopReason).toBe(denied ? "error" : "stop");
+		},
+	);
+
+	test("a rejected capability keeps a safe parameter without echoing the prompt or a secret", async () => {
+		const code = "subscription_sharing_unsupported_capability";
+		const result = await streamOpenAIResponses(model, context, {
+			apiKey: "unmarked-secret",
+			fetch: async () =>
+				Response.json(
+					{
+						detail: { code, param: "tools[0].type", message: "Unsupported unmarked-secret" },
+					},
+					{ status: 400 },
+				),
+		}).result();
+		expect(result.errorMessage).toContain("tools[0].type");
+		expect(result.errorMessage).toContain(code);
+		expect(JSON.stringify(result)).not.toMatch(/private conversation|unmarked-secret|Raw HTTP/);
+		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(false);
+	});
+
+	test("the server can stop retries of a temporary usage check without invalidating the login", async () => {
+		let count = 0;
+		const result = await streamSimple(model, context, {
+			apiKey: "pinned",
+			fetch: async () => {
+				if (++count > 1) return completion();
+				return Response.json(
+					{ error: { code: "subscription_sharing_usage_unavailable", message: "Too many requests" } },
+					{
+						status: 503,
+						headers: { "x-should-retry": "false" },
+					},
+				);
+			},
+		}).result();
+		expect(count).toBe(1);
+		expect(result.errorStatus).toBe(503);
+		const id = AIError.classifyMessage(result);
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.is(id, AIError.Flag.RetriesExhausted)).toBe(true);
+		expect(AIError.is(id, AIError.Flag.AuthFailed)).toBe(false);
+		expect(AIError.is(id, AIError.Flag.UsageLimit)).toBe(false);
+	});
+
+	test.each([
+		{ status: 503, error: { code: "subscription_sharing_user_unavailable" } },
+		{ status: 429, error: { type: "rate_limit_exceeded" } },
+	])("a transient $status can recover on the same registration", async ({ status, error }) => {
+		const sent: (string | null)[] = [];
+		const result = await streamSimple(model, context, {
+			apiKey: ctx => (ctx.lastChance ? "other" : "original"),
+			fetch: async (_input, init) => {
+				sent.push(new Headers(init?.headers).get("authorization"));
+				if (sent.length === 1) return Response.json({ error }, { status, headers: { "retry-after-ms": "1" } });
+				return completion();
+			},
+		}).result();
+		expect(sent).toEqual(["Bearer original", "Bearer original"]);
+		expect(result.stopReason).toBe("stop");
+	});
+
+	test("a generic quota type on 429 does not trigger the rate-limit retry loop", async () => {
+		let count = 0;
+		const result = await streamOpenAIResponses(model, context, {
+			apiKey: "account",
+			fetch: async () => {
+				if (++count > 1) return completion();
+				return Response.json({ error: { type: "insufficient_quota" } }, { status: 429 });
+			},
+		}).result();
+		expect(count).toBe(1);
+		expect(AIError.is(result.errorId, AIError.Flag.UsageLimit)).toBe(true);
+	});
+
+	test("a service failure before the first token can recover on the same stateless route", async () => {
+		const sent: string[] = [];
+		const result = await streamSimple(model, context, {
+			apiKey: "registered",
+			fetch: async (url, init) => {
+				sent.push(`${init?.method} ${url}`);
+				if (sent.length > 1) return completion();
+				const event = {
+					type: "response.failed",
+					response: { error: { code: "subscription_sharing_user_unavailable" } },
+				};
+				return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { "x-request-id": "req_failed" } });
+			},
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(result.requestId).not.toBe("req_failed");
+		expect(sent).toEqual(["POST https://api.openai.com/v1/responses", "POST https://api.openai.com/v1/responses"]);
+	});
+
+	test("a failed stream retains partial text and billed usage without leaking the error frame or replaying it", async () => {
+		const events = [
+			{ type: "response.created", response: { id: "resp_1", status: "in_progress" } },
+			{ type: "response.output_item.added", item: { type: "message", id: "msg_1", role: "assistant", content: [] } },
+			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+			{ type: "response.output_text.delta", delta: "partial answer" },
+			{
+				type: "response.failed",
+				response: {
+					status: "failed",
+					status_details: { error: { code: "subscription_sharing_usage_unavailable", message: "Bearer hidden" } },
+					usage: { input_tokens: 11, output_tokens: 2, total_tokens: 13 },
+				},
+			},
+		];
+		const requests: string[] = [];
+		const frames: string[] = [];
+		const result = await streamSimple(model, context, {
+			apiKey: "registered",
+			onSseEvent: frame => frames.push(frame.raw.join("\n")),
+			fetch: async (_input, init) => {
+				requests.push(init?.method ?? "GET");
+				return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+					headers: { "content-type": "text/event-stream", "x-request-id": "req_stream" },
+				});
+			},
+		}).result();
+		expect(requests).toEqual(["POST"]);
+		expect(result.stopReason).toBe("error");
+		expect(result.content).toMatchObject([{ type: "text", text: "partial answer" }]);
+		expect(result.usage).toMatchObject({ input: 11, output: 2 });
+		expect(result.requestId).toBe("req_stream");
+		expect(result.errorCode).toBe("subscription_sharing_usage_unavailable");
+		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
+		expect(frames.join("\n")).toContain("partial answer");
+		expect(frames.join("\n")).toContain("subscription_sharing_usage_unavailable");
+		expect(JSON.stringify({ result, frames })).not.toContain("hidden");
+	});
+
+	test("a flat stream permission error cannot start a reauthentication loop", async () => {
+		const code = "chatpass_v2_scope_not_authorized";
+		let requests = 0;
+		const result = await streamSimple(model, context, {
+			apiKey: ctx => (ctx.lastChance ? "other" : "registered"),
+			fetch: async () => {
+				requests++;
+				return new Response(
+					`data: ${JSON.stringify({ type: "error", code, message: "Invalid access_token scope" })}\n\n`,
+				);
+			},
+		}).result();
+		expect(requests).toBe(1);
+		expect(AIError.is(result.errorId, AIError.Flag.AuthFailed)).toBe(true);
+		expect(result.errorMessage).toContain(code);
+		expect(result.errorMessage).not.toContain("access_token");
+	});
+
+	test("a usage limit sent as response.failed links to usage exactly once", async () => {
+		const error = { code: "subscription_sharing_usage_limit_exceeded", message: `Limit reached. See ${usageUrl}` };
+		const result = await streamOpenAIResponses(model, context, {
+			apiKey: "registered",
+			fetch: async () =>
+				new Response(`data: ${JSON.stringify({ type: "response.failed", response: { error } })}\n\n`),
+		}).result();
+		expect(result.errorMessage?.split(usageUrl)).toHaveLength(2);
+		expect(AIError.is(result.errorId, AIError.Flag.UsageLimit)).toBe(true);
+		expect(result.errorStatus).toBeUndefined();
+	});
+
+	test("ordinary API-key requests retain their own error handling", async () => {
+		const regular = getBundledModel<"openai-responses">("openai", "gpt-4o-mini");
+		const result = await streamOpenAIResponses(regular, context, {
+			apiKey: "sk-example",
+			maxHttpAttempts: 1,
+			fetch: async () =>
+				Response.json(
+					{
+						error: {
+							code: "subscription_sharing_usage_limit_exceeded",
+							message: "Normal API error",
+						},
+					},
+					{ status: 429 },
+				),
+		}).result();
+		expect(result.errorMessage).toContain("Normal API error");
+		expect(result.errorMessage).not.toContain(usageUrl);
+		expect(result.errorCode).toBeUndefined();
+	});
+});
 
 describe("ChatGPT subscription Responses transport", () => {
 	test("uses the public SSE endpoint and omits unsupported payload fields", async () => {

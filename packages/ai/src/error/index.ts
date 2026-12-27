@@ -13,5 +13,6 @@ export * from "./network-cause";
 export * from "./oauth";
 export * from "./provider";
 export * from "./rate-limit";
+export * from "./registration";
 export * from "./retryable";
 export * from "./validation";

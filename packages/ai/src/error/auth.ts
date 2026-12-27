@@ -1,4 +1,5 @@
 import { attach, create, Flag } from "./flags";
+import { OAuthError } from "./oauth";
 
 /**
  * No API key / credential was available to dispatch a request.
@@ -64,6 +65,34 @@ export class OAuthRefreshUnavailableError extends Error {
 		this.provider = provider;
 		attach(this, create(Flag.Transient));
 	}
+}
+
+/** A token resolver may include upstream credentials in its reason or cause. Keep only the recovery action. */
+export function registrationAccessError(provider: string, error: unknown): Error {
+	if (error instanceof SealedCredentialError) return error;
+	if (error instanceof LoginCancelledError || (error instanceof Error && error.name === "AbortError"))
+		return new LoginCancelledError();
+	if (
+		error instanceof OAuthRefreshUnavailableError ||
+		(error instanceof OAuthError && (error.kind === "timeout" || error.kind === "polling"))
+	) {
+		return new OAuthError("ChatGPT sign-in is temporarily unavailable. Try again later.", {
+			provider,
+			kind: "polling",
+			definitive: false,
+		});
+	}
+	if (error instanceof OAuthError && error.definitive) {
+		return new OAuthError(
+			`ChatGPT authorization has expired. Run /login ${provider} to reconnect the original account.`,
+			{
+				provider,
+				kind: "token-refresh",
+				definitive: true,
+			},
+		);
+	}
+	return new MissingApiKeyError(provider, `Run /login ${provider} to sign in with the original ChatGPT account.`);
 }
 
 /** A user-facing login flow required an `onPrompt` callback that was not supplied. */

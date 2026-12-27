@@ -27,6 +27,7 @@ import { getCustomApi } from "./api-registry";
 import {
 	type ApiKey,
 	type ApiKeyResolution,
+	type ApiKeyResolver,
 	createAuthRetryKeyState,
 	isApiKeyResolver,
 	preferAuthRetryError,
@@ -807,7 +808,13 @@ function isRetryableUpstreamError(
 	error: unknown,
 	status: number | undefined,
 	message: string | undefined,
+	errorCode?: string,
 ): boolean {
+	// Only an unclassified 401 may need a fresh bearer on this registration.
+	if (authPolicyFor(model.provider)?.registrationErrors) {
+		const code = error instanceof AIError.RegistrationError ? error.code : errorCode;
+		if (status !== 401 || AIError.registrationErrorRule(model.provider, code)) return false;
+	}
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
 	if (AIError.isAuthRetryableError(error)) return true;
@@ -984,6 +991,7 @@ function streamSimpleRequest<TApi extends Api>(
 		? withRequestServiceTier(requestOptions.apiKey, requestOptions.serviceTier)
 		: undefined;
 	if (apiKeyResolver) {
+		const policy = authPolicyFor(model.provider);
 		const outer = new AssistantMessageEventStream();
 		const signal = requestOptions?.signal;
 		// One inner attempt against a resolved key, or against the Bedrock AWS
@@ -1036,6 +1044,7 @@ function streamSimpleRequest<TApi extends Api>(
 							event.error,
 							extractStatusFromAssistantError(event.error),
 							event.error.errorMessage,
+							event.error.errorCode,
 						)
 					) {
 						return {
@@ -1089,6 +1098,12 @@ function streamSimpleRequest<TApi extends Api>(
 				initial = await apiKeyResolver({ lastChance: false, error: undefined, signal });
 				lastKey = resolvedApiKeyBearer(initial);
 			} catch (error) {
+				if (policy?.registrationErrors) {
+					outer.fail(
+						signal?.aborted ? new AIError.AbortError() : AIError.registrationAccessError(model.provider, error),
+					);
+					return;
+				}
 				if (error instanceof AIError.SealedCredentialError) {
 					outer.fail(error);
 					return;
@@ -1109,12 +1124,28 @@ function streamSimpleRequest<TApi extends Api>(
 					if (failure) emitFailure(failure);
 					return;
 				}
-				outer.fail(new AIError.MissingApiKeyError(model.provider));
+				outer.fail(
+					policy?.registrationErrors
+						? AIError.registrationAccessError(model.provider, undefined)
+						: new AIError.MissingApiKeyError(model.provider),
+				);
 				return;
 			}
 			const retryState = createAuthRetryKeyState(lastKey);
 			let failure = await runAttempt(initial);
 			if (!failure) return;
+			// Even SDK-supplied resolvers must not get a sibling request. When
+			// the original login has a durable id, require it on the refresh too.
+			const originalId = typeof initial === "object" ? initial.credentialId : undefined;
+			const retryResolver: ApiKeyResolver = policy?.noRotation
+				? async ctx => {
+						if (ctx.lastChance) return undefined;
+						const next = await apiKeyResolver(ctx);
+						if (originalId !== undefined && (typeof next !== "object" || next.credentialId !== originalId))
+							return undefined;
+						return next;
+					}
+				: apiKeyResolver;
 			let reportedFailure = failure;
 			while (true) {
 				// Caller aborted between attempts: don't mint a fresh token or fire
@@ -1123,7 +1154,7 @@ function streamSimpleRequest<TApi extends Api>(
 				let nextResolved: ApiKeyResolution;
 				const nextKey = await resolveNextAuthRetryKey(
 					retryState,
-					apiKeyResolver,
+					retryResolver,
 					failure.error,
 					signal,
 					resolved => {

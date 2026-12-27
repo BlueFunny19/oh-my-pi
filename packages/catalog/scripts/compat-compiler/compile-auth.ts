@@ -20,6 +20,7 @@ import type {
 	CompiledOAuthCodeLogin,
 	CompiledOAuthRequest,
 	CompiledRefresh,
+	CompiledRegistrationError,
 	CompiledUserinfo,
 } from "../../src/compat/types";
 import { utcInstant } from "../../src/utils";
@@ -760,6 +761,22 @@ function refreshNode(node: KdlNodeView, login: CompiledLogin | undefined): Compi
 	return refresh as Extract<CompiledRefresh, { kind: "request" }>;
 }
 
+function registrationErrors(node: KdlNodeView): Record<string, CompiledRegistrationError> {
+	if (node.args.length) malformed(node);
+	const errors: Record<string, CompiledRegistrationError> = {};
+	for (const entry of children(node, [])) {
+		const kind = entry.name;
+		if (kind !== "quota" && kind !== "auth" && kind !== "request" && kind !== "unavailable" && kind !== "rate-limit")
+			malformed(entry);
+		const message = requiredProp(entry, "message");
+		for (const code of stringList(entry, ["message"])) {
+			if (code in errors) malformed(entry);
+			errors[code] = { kind, message };
+		}
+	}
+	return errors;
+}
+
 function provider(node: KdlNodeView): CompiledAuthProvider {
 	validateProps(node, []);
 	const id = singleString(node);
@@ -803,8 +820,8 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "registration-models":
 				result.registrationModels = singleBool(child);
 				break;
-			case "registration-terminal-errors":
-				result.registrationTerminalErrors = stringList(child);
+			case "registration-errors":
+				result.registrationErrors = registrationErrors(child);
 				break;
 			case "no-rotation":
 				result.noRotation = singleBool(child);

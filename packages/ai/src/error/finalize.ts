@@ -10,6 +10,7 @@ import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } f
 import { addFlag, classify, classifyMessage, Flag, is, status } from "./flags";
 import { formatMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
+import { RegistrationError } from "./registration";
 
 /** Context a provider catch block hands to {@link finalize}. */
 export interface FinalizeOptions {
@@ -58,7 +59,7 @@ export interface FinalizeResult {
  */
 export async function finalize(error: unknown, opts: FinalizeOptions = {}): Promise<FinalizeResult> {
 	const aborted = opts.abortTracker ? opts.abortTracker.wasCallerAbort() : opts.signal?.aborted === true;
-	const errorStatus = status(error);
+	const errorStatus = error instanceof RegistrationError ? error.status : status(error);
 	const currentStatus = errorStatus ?? opts.capturedErrorResponse?.status;
 
 	let message: string;
@@ -94,6 +95,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		provider: opts.provider,
 		model: opts.model,
 		errorId: classify(classificationError, opts.api),
+		errorCode: error instanceof RegistrationError ? error.code : undefined,
 		errorMessage: message,
 		errorStatus: currentStatus,
 	});

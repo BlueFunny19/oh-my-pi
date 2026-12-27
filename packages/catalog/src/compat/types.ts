@@ -645,8 +645,8 @@ export interface CompiledAuthProvider {
 	responsesBearerBaseUrl?: string;
 	/** Allow the selected registration to list models at the fixed Responses origin. */
 	registrationModels?: boolean;
-	/** Account and permission failures a token refresh cannot repair. */
-	registrationTerminalErrors?: string[];
+	/** Authoritative wire codes for requests using a selected registration. */
+	registrationErrors?: Record<string, CompiledRegistrationError>;
 	/** Do not rotate between credentials after a request failure. */
 	noRotation?: boolean;
 	/** Remove credential rows rather than retaining disabled grants. */
@@ -720,6 +720,12 @@ export interface CompiledAuthProvider {
 	result?: "api-key";
 	login?: CompiledLogin;
 	refresh?: CompiledRefresh;
+}
+
+/** How a documented registration error should be classified and shown without a server message. */
+export interface CompiledRegistrationError {
+	kind: "quota" | "auth" | "request" | "unavailable" | "rate-limit";
+	message: string;
 }
 
 /** Compiled auth stratum: providers in `/login` display order. */

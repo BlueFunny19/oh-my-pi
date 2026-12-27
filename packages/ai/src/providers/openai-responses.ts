@@ -137,6 +137,7 @@ import {
 	type OpenAIPromptCacheOptions,
 	type OpenAIStrictToolsScope,
 	type OpenAIStrictToolsState,
+	populateResponsesUsageFromResponse,
 	processResponsesStream,
 	replaysEncryptedReasoning,
 	resolveOpenAICompatPolicy,
@@ -297,6 +298,7 @@ function isOpenAIResponsesReplayUnsafeEvent(event: ResponseStreamEvent): boolean
 }
 
 function isRetryableOpenAIResponsesStreamFailure(error: unknown): boolean {
+	if (error instanceof AIError.RegistrationError) return error.transient;
 	// Terminal malformed output needs the agent's corrective reminder, not an
 	// identical billable replay inside the transport adapter.
 	if (
@@ -842,9 +844,6 @@ const streamOpenAIResponsesOnce = (
 		const abortTracker = createAbortSourceTracker(options?.signal);
 		const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(OPENAI_RESPONSES_FIRST_EVENT_TIMEOUT_MESSAGE);
 		const { requestAbortController, requestSignal } = abortTracker;
-		const onSseEvent = options?.onSseEvent;
-		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
-
 		try {
 			// Keep transport and continuation state on the fork's session even when
 			// the request headers route it to the parent's cache.
@@ -854,6 +853,13 @@ const streamOpenAIResponsesOnce = (
 			const bearerBaseUrl =
 				typeof deployment.responsesBearerBaseUrl === "string" ? deployment.responsesBearerBaseUrl : undefined;
 			const apiKey = options?.apiKey || (bearerBaseUrl ? "" : getEnvApiKey(model.provider)) || "";
+			const onSseEvent = options?.onSseEvent;
+			const rawSseObserver = openAIRawSseObserver(
+				bearerBaseUrl && onSseEvent
+					? (frame, target) => onSseEvent(AIError.registrationDebugFrame(model.provider, frame), target)
+					: onSseEvent,
+				model,
+			);
 			if (bearerBaseUrl && (!apiKey || apiKey === NO_AUTH_SENTINEL || apiKey.startsWith("sk-"))) {
 				throw new AIError.MissingApiKeyError(model.provider, `Run /login ${model.provider} to sign in.`);
 			}
@@ -895,7 +901,11 @@ const streamOpenAIResponsesOnce = (
 						"Restricted bearer credentials require a POST to the Responses endpoint",
 					);
 				}
-				return (options?.fetch ?? fetch)(input, bearerBaseUrl ? { ...init, redirect: "error" } : init);
+				const send = options?.fetch ?? fetch;
+				if (!bearerBaseUrl) return send(input, init);
+				return send(input, { ...init, redirect: "error" }).then(response =>
+					AIError.boundRegistrationResponse(response, requestSignal),
+				);
 			};
 			let transportSessions = providerSessionState?.transports;
 			if (deployment.supportsWebsockets === false) {
@@ -1096,7 +1106,8 @@ const streamOpenAIResponsesOnce = (
 				url: requestUrl,
 				body: chained.params,
 			};
-			rawRequestDump = activeRawRequestDump;
+			// A registration failure must never attach the submitted conversation to its diagnostic.
+			if (!bearerBaseUrl) rawRequestDump = activeRawRequestDump;
 			// The input the latest frame actually sent: a chained WebSocket frame sends only its
 			// delta, so validation errors name positions within it.
 			let sentInput: OpenAIResponsesSamplingParams["input"];
@@ -1156,9 +1167,19 @@ const streamOpenAIResponsesOnce = (
 							copilotCacheKey,
 							copilotCacheSnapshot,
 						),
-						shouldRetryResponse: (response, bodyText) =>
-							!AIError.isRequestBodyReadTimeout(response.status, bodyText) ||
-							lastSubmittedRequestWasFullReplay !== true,
+						shouldRetryResponse: (response, bodyText) => {
+							if (bearerBaseUrl) {
+								const errorCode = AIError.registrationErrorCode(
+									model.provider,
+									AIError.parseJsonBody(bodyText),
+								);
+								if (AIError.isTerminalRegistrationError({ provider: model.provider, errorCode })) return false;
+							}
+							return (
+								!AIError.isRequestBodyReadTimeout(response.status, bodyText) ||
+								lastSubmittedRequestWasFullReplay !== true
+							);
+						},
 						// Transient 408/429/5xx get Retry-After-aware transport
 						// retries; the first-event watchdog aborts `requestSignal`,
 						// so retries cannot extend the caller's deadline.
@@ -1167,7 +1188,13 @@ const streamOpenAIResponsesOnce = (
 					// Disarm the first-event watchdog as soon as headers arrive — a slow
 					// onResponse callback must not abort an already-connected stream.
 					clearTimeout(requestTimeout);
-					await notifyProviderResponse(options, response, model, requestId);
+					if (bearerBaseUrl) output.requestId = AIError.registrationHeaderId(response.headers, apiKey);
+					await notifyProviderResponse(
+						options,
+						response,
+						model,
+						bearerBaseUrl ? (output.requestId ?? null) : requestId,
+					);
 					return events;
 				} finally {
 					clearTimeout(requestTimeout);
@@ -1275,6 +1302,12 @@ const streamOpenAIResponsesOnce = (
 							}
 							break;
 						} catch (error) {
+							if (
+								bearerBaseUrl &&
+								error instanceof OpenAIHttpError &&
+								!AIError.canRepairRegistrationRequest(model.provider, error, apiKey)
+							)
+								throw error;
 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 							const reasoningEffortFallback =
 								activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
@@ -1405,6 +1438,13 @@ const streamOpenAIResponsesOnce = (
 						}
 					}
 				} catch (error) {
+					if (bearerBaseUrl && error instanceof OpenAIHttpError) {
+						throw new AIError.RegistrationError(model.provider, error.captured.bodyJson, {
+							status: error.status,
+							headers: error.headers,
+							accessToken: apiKey,
+						});
+					}
 					if (error instanceof OpenAIResponsesRequestRejection) {
 						throwOpenAIResponsesEventError(error.event, output, model.provider);
 					}
@@ -1431,6 +1471,13 @@ const streamOpenAIResponsesOnce = (
 				const timedOpenaiStream = useWebSocket ? openaiStream : timeResponsesStream(openaiStream);
 				const observedOpenaiStream = (async function* (): AsyncGenerator<ResponseStreamEvent> {
 					for await (const event of timedOpenaiStream) {
+						if (bearerBaseUrl && AIError.isRegistrationFailureEvent(event)) {
+							if ("response" in event) populateResponsesUsageFromResponse(output, event.response?.usage);
+							throw new AIError.RegistrationError(model.provider, event, {
+								accessToken: apiKey,
+								requestId: output.requestId,
+							});
+						}
 						if (isOpenAIResponsesReplayUnsafeEvent(event)) {
 							sawReplayUnsafeOutput = true;
 							if (!forwardAttemptLive) {
@@ -1638,7 +1685,10 @@ const streamOpenAIResponsesOnce = (
 					const replaySafe =
 						!useWebSocket && !sawReplayUnsafeOutput && !requestSignal.aborted && !abortTracker.wasCallerAbort();
 					// An in-stream refusal of replayed encrypted reasoning, before any output.
-					const encryptedReasoningRetry = replaySafe && (await prepareEncryptedReasoningRetry(streamFailure));
+					const encryptedReasoningRetry =
+						replaySafe &&
+						!(streamFailure instanceof AIError.RegistrationError && streamFailure.code) &&
+						(await prepareEncryptedReasoningRetry(streamFailure));
 					const canRetry =
 						encryptedReasoningRetry ||
 						(replaySafe &&
@@ -1800,6 +1850,10 @@ const streamOpenAIResponsesOnce = (
 				capturedErrorResponse,
 			});
 			applyFinalizeResult(output, result);
+			if (classifiedError instanceof AIError.RegistrationError && result.stopReason === "error") {
+				output.errorCode = classifiedError.code;
+				output.requestId = classifiedError.requestId;
+			}
 			if (AIError.isRequestBodyReadTimeout(result.status, result.message) && lastSubmittedRequestWasFullReplay) {
 				output.requestBodyReadTimeoutFullReplay = true;
 			}
