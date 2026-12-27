@@ -63,7 +63,7 @@ import { bindingGlyph, keyGlyph, selectNavGlyphs } from "../../styles/panels/com
 /** Catalog access the switcher needs: the browser's reads plus a refresh when stale. */
 export interface ModelPickerRegistry extends ModelBrowserRegistry {
 	/** Bring the catalog up to date without rebuilding a current one; true when it moved. */
-	refreshIfStale(): Promise<boolean>;
+	refreshIfStale(sessionId?: string): Promise<boolean>;
 	/** Follow discovered models as they land; returns the unsubscribe function. */
 	onCatalogLanded(listener: () => void): () => void;
 }
@@ -237,7 +237,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				selectors.add(item.id.toLowerCase());
 				selectors.add(item.selector.toLowerCase());
 			}
-			for (const model of registry.getAll()) {
+			for (const model of registry.getAll(undefined, props.sessionId)) {
 				selectors.add(model.id.toLowerCase());
 				selectors.add(formatModelString(model).toLowerCase());
 			}
@@ -475,7 +475,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const stopFollowing = registry.onCatalogLanded(() => void resync().catch(showError));
 	onCleanup(stopFollowing);
 	registry
-		.refreshIfStale()
+		.refreshIfStale(props.sessionId)
 		.then(changed => (changed ? resync() : undefined))
 		.catch(showError)
 		.finally(stopFollowing);

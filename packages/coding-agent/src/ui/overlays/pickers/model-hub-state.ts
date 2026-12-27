@@ -276,6 +276,7 @@ export class ModelHubState {
 	#scheduledRefreshes = new Map<string, Timer>();
 	#pendingCredentialRefreshes = new Set<string>();
 	readonly #currentSelector: ModelHubOptions["currentSelector"];
+	readonly sessionId?: string;
 	/** The opening freshness check is in flight (an empty scope shows as loading). */
 	#catalogRefreshing = false;
 	/** Stops following landings; set while the opening freshness check runs. */
@@ -293,6 +294,7 @@ export class ModelHubState {
 		this.callbacks = callbacks;
 		this.#scopedModels = scopedModels;
 		this.#currentSelector = options.currentSelector;
+		this.sessionId = options.sessionId;
 		this.#rows = options.terminalRows ?? (() => 40);
 		this.browser = new ModelBrowserState(source, {
 			emptyText: () => this.emptyStateMessage(),
@@ -322,7 +324,7 @@ export class ModelHubState {
 			// Each provider's models show as they land, not once the slowest one answered.
 			this.#stopFollowing = this.registry.onCatalogLanded(() => void this.#afterRegistryRefresh().catch(showError));
 			this.registry
-				.refreshIfStale()
+				.refreshIfStale(this.sessionId)
 				.then(changed => {
 					if (changed) return this.#afterRegistryRefresh();
 				})
@@ -609,7 +611,7 @@ export class ModelHubState {
 		if (this.browser.query.trim()) {
 			return `  No matching models in ${entry.label}. Switch to All models to search every provider.`;
 		}
-		const state = this.registry.getProviderDiscoveryState(entry.providerId ?? "");
+		const state = this.registry.getProviderDiscoveryState(entry.providerId ?? "", this.sessionId);
 		if (!state) return undefined;
 		const age = discoveryAge(state.fetchedAt);
 		switch (state.status) {
@@ -672,7 +674,7 @@ export class ModelHubState {
 	/** Catalog models of a signed-out provider (none in a --models scope). */
 	lockedCatalog(entry: SidebarEntry): Model[] {
 		if (this.scoped) return [];
-		return this.registry.getAll("all").filter(model => model.provider === entry.providerId);
+		return this.registry.getAll("all", this.sessionId).filter(model => model.provider === entry.providerId);
 	}
 
 	/** A strip chip's spans (`symbol` resolves glyphs: the theme's in the terminal). */
@@ -713,6 +715,7 @@ export class ModelHubState {
 			this.source,
 			this.registry,
 			this.#scopedModels.map(entry => entry.model),
+			this.sessionId,
 		);
 		this.#configError = scope.error;
 		this.#roles = scope.roles;
@@ -768,14 +771,15 @@ export class ModelHubState {
 		if (!this.scoped) {
 			for (const provider of catalog.keys())
 				if (!unlocked.has(provider) && !disabled.has(provider)) locked.add(provider);
-			for (const provider of this.registry.getDiscoverableProviders()) {
+			for (const provider of this.registry.getDiscoverableProviders(this.sessionId)) {
 				if (unlocked.has(provider) || disabled.has(provider)) continue;
 				// Keyless discoverable endpoints surface so discovery can fill them; catalog providers without auth stay locked.
-				const authenticated = this.registry.authStorage.keys.source(provider) !== undefined;
+				const authenticated =
+					this.registry.authStorage.keys.source(provider, { sessionId: this.sessionId }) !== undefined;
 				if (!authenticated && locked.has(provider)) continue;
 				if (!authenticated) {
 					// Implicit local endpoints stay hidden until discovery reaches a server.
-					const discovery = this.registry.getProviderDiscoveryState(provider);
+					const discovery = this.registry.getProviderDiscoveryState(provider, this.sessionId);
 					if (discovery?.optional && (discovery.status === "idle" || discovery.status === "unavailable")) continue;
 				}
 				locked.delete(provider);
@@ -1079,9 +1083,14 @@ export class ModelHubState {
 
 	async #refreshProvider(providerId: string, refreshCommandCredentials = false): Promise<void> {
 		try {
-			if (refreshCommandCredentials)
-				await this.registry.refreshProvider(providerId, "online", { refreshCommandCredentials: true });
-			else await this.registry.refreshProvider(providerId, "online");
+			if (refreshCommandCredentials || this.sessionId) {
+				await this.registry.refreshProvider(providerId, "online", {
+					...(refreshCommandCredentials && { refreshCommandCredentials }),
+					...(this.sessionId && { sessionId: this.sessionId }),
+				});
+			} else {
+				await this.registry.refreshProvider(providerId, "online");
+			}
 			await this.#afterRegistryRefresh(providerId);
 		} catch (error) {
 			this.#configError = errorMessage(error);
@@ -1117,8 +1126,9 @@ export class ModelHubState {
 			? scopedRolePool(
 					this.#scopedModels.map(entry => entry.model),
 					this.registry,
+					this.sessionId,
 				)
-			: this.registry.getAll("all");
+			: this.registry.getAll("all", this.sessionId);
 		const lookup: ModelRoleLookup = {
 			getModelRole: other =>
 				scope === "project"
@@ -1274,7 +1284,7 @@ export class ModelHubState {
 
 	/** Registry lookup (case-insensitive, alias-aware; signed-out providers too) of a fallback entry's model. */
 	#findFallbackModel(provider: string, id: string): ModelBrowserItem | undefined {
-		const model = this.registry.find(provider, id);
+		const model = this.registry.find(provider, id, this.sessionId);
 		return model ? itemOf(model) : undefined;
 	}
 

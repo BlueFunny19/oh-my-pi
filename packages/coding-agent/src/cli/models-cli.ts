@@ -5,7 +5,7 @@
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -62,7 +62,9 @@ function formatLimit(n: number | null): string {
 }
 
 function byProviderThenId(left: Model<Api>, right: Model<Api>): number {
-	return left.provider.localeCompare(right.provider) || left.id.localeCompare(right.id);
+	const byProvider = left.provider.localeCompare(right.provider);
+	if (byProvider || authPolicyFor(left.provider)?.registrationModels) return byProvider;
+	return left.id.localeCompare(right.id);
 }
 
 /** One `--json` row; `compat` holds sparse overrides in force with `extraBody` values redacted, null when none. */

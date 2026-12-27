@@ -395,8 +395,8 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 		refresh: (registry, strategy, options) => registry.refresh(strategy, options),
 		refreshProvider: (registry, providerId, strategy, options) =>
 			registry.refreshProvider(providerId, strategy, options),
-		refreshDiscoverableProviders: (registry, providerIds, strategy) =>
-			registry.refreshDiscoverableProviders(providerIds, strategy),
+		refreshDiscoverableProviders: (registry, providerIds, strategy, sessionId) =>
+			registry.refreshDiscoverableProviders(providerIds, strategy, sessionId),
 		refreshRuntimeProviders: (registry, strategy) => registry.refreshRuntimeProviders(strategy),
 		hydrateCredentialScopedModelCaches: (registry, providers) =>
 			registry.hydrateCredentialScopedModelCaches(providers === undefined ? undefined : new Set(providers)),
@@ -404,7 +404,7 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 		refreshInBackground: (registry, strategy) => registry.refreshInBackground(strategy),
 		isBackgroundRefreshPending: registry => registry.isBackgroundRefreshPending(),
 		awaitBackgroundRefresh: registry => registry.awaitBackgroundRefresh(),
-		refreshIfStale: registry => registry.refreshIfStale(),
+		refreshIfStale: (registry, sessionId) => registry.refreshIfStale(sessionId),
 		awaitInitialBackgroundRefresh: (registry, signal) => registry.awaitInitialBackgroundRefresh(signal),
 	};
 }

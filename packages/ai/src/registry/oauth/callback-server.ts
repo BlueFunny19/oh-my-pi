@@ -637,6 +637,19 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 		});
 	}
 
+	#callbackPage(
+		state: { ok: true; receivedOnly?: true } | { ok?: false; canceled?: true; error?: string },
+		status: number,
+	): Response {
+		return new Response(
+			(templateHtml as unknown as string).replaceAll("__OAUTH_STATE__", () => serializeCallbackState(state)),
+			{
+				status,
+				headers: { ...this.#callbackHeaders, "Content-Type": "text/html; charset=utf-8" },
+			},
+		);
+	}
+
 	/**
 	 * Handle OAuth callback HTTP request. Two routes on the same loopback server:
 	 * - `callbackPath` (default `/callback`) — the provider redirect target.
@@ -675,19 +688,22 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 		if (this.#parseCallback && redirectUri) {
 			try {
 				const result = this.#parseCallback(req.url, redirectUri, expectedState, "browser");
-				if (!result) return new Response("Invalid sign-in state.", { status: 400, headers: this.#callbackHeaders });
+				if (!result) return this.#callbackPage({ ok: false, error: "Invalid sign-in state." }, 400);
 				const resolve = this.#callbackResolve;
 				queueMicrotask(() => resolve?.(result));
-				return new Response("Authorization received. Return to Oh My Pi to finish sign-in.", {
-					headers: this.#callbackHeaders,
-				});
+				// The exchange still has to verify the registration. Keep the parsed
+				// code, state and issued client id entirely out of the browser page.
+				return this.#callbackPage({ ok: true, receivedOnly: true }, 200);
 			} catch (error) {
 				const reject = this.#callbackReject;
 				queueMicrotask(() => reject?.(error as Error));
-				return new Response("Authorization failed. Return to Oh My Pi.", {
-					status: 400,
-					headers: this.#callbackHeaders,
-				});
+				if (error instanceof AIError.LoginCancelledError) {
+					return this.#callbackPage(
+						{ ok: false, canceled: true, error: "Sign-in canceled. You can close this window." },
+						400,
+					);
+				}
+				return this.#callbackPage({ ok: false, error: "Authorization failed. Return to Oh My Pi." }, 400);
 			}
 		}
 
@@ -733,13 +749,7 @@ export abstract class OAuthCallbackFlow<T extends CallbackResult = CallbackResul
 			});
 		}
 
-		return new Response(
-			(templateHtml as unknown as string).replaceAll("__OAUTH_STATE__", () => serializeCallbackState(resultState)),
-			{
-				status: resultState.ok || canceled ? 200 : 500,
-				headers: { "Content-Type": "text/html" },
-			},
-		);
+		return this.#callbackPage(resultState, resultState.ok || canceled ? 200 : 500);
 	}
 
 	/**

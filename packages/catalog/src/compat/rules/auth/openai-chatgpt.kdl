@@ -8,6 +8,8 @@ auth "openai-chatgpt" {
 	registration-hook hook="openai-chatgpt"
 	no-key-fallback #true
 	responses-bearer-base-url "https://api.openai.com/v1"
+	registration-models #true
+	registration-terminal-errors "subscription_sharing_invalid_user" "chatpass_v2_scope_not_authorized" "chatpass_v2_invalid_authorization_context"
 	no-rotation #true
 	erase-on-removal #true
 	oauth-identity "oidc-registration"

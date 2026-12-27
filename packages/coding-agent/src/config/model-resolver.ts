@@ -1954,10 +1954,10 @@ export function disabledProviderIds(settings?: Settings): ReadonlySet<string> {
 	return new Set(settings ? cfgDisabledProviders.get(settings) : undefined);
 }
 
-function parseSessionModelSelector(modelRegistry: Pick<ModelRegistry, "find">, selector: string) {
+function parseSessionModelSelector(modelRegistry: Pick<ModelRegistry, "find">, selector: string, sessionId?: string) {
 	return parseModelString(selector, {
 		...MAX_THINKING_SUFFIX_OPTIONS,
-		isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
+		isLiteralModelId: (provider, id) => modelRegistry.find(provider, id, sessionId) !== undefined,
 	});
 }
 
@@ -1972,22 +1972,23 @@ function parseSessionModelSelector(modelRegistry: Pick<ModelRegistry, "find">, s
 export function resolveRoutedModelSelector(
 	modelRegistry: Pick<ModelRegistry, "find">,
 	selector: string,
+	sessionId?: string,
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
-	const parsed = parseSessionModelSelector(modelRegistry, selector);
+	const parsed = parseSessionModelSelector(modelRegistry, selector, sessionId);
 	if (!parsed) return undefined;
-	const literal = modelRegistry.find(parsed.provider, parsed.id);
+	const literal = modelRegistry.find(parsed.provider, parsed.id, sessionId);
 	if (literal) return { model: literal, thinkingLevel: automaticThinkingLevel(literal, parsed.thinkingLevel) };
 
 	const routing = splitUpstreamRouting(parsed.id);
 	if (!routing) return undefined;
-	let base = modelRegistry.find(parsed.provider, routing.base);
+	let base = modelRegistry.find(parsed.provider, routing.base, sessionId);
 	let thinkingLevel = parsed.thinkingLevel;
 	if (!base) {
 		// Older selectors put the pin before a literal suffix (`model@host:max`) or after the effort.
 		const original = splitUpstreamRouting(selector);
-		const unpinned = original && parseSessionModelSelector(modelRegistry, original.base);
+		const unpinned = original && parseSessionModelSelector(modelRegistry, original.base, sessionId);
 		if (!unpinned) return undefined;
-		base = modelRegistry.find(unpinned.provider, unpinned.id);
+		base = modelRegistry.find(unpinned.provider, unpinned.id, sessionId);
 		thinkingLevel = unpinned.thinkingLevel;
 	}
 	if (!base || !supportsUpstreamRouting(base)) return undefined;
@@ -2012,7 +2013,7 @@ export function resolveSessionModelSelector(
 	selector: string,
 	sessionId?: string,
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
-	const resolved = resolveRoutedModelSelector(modelRegistry, selector);
+	const resolved = resolveRoutedModelSelector(modelRegistry, selector, sessionId);
 	if (!resolved) return undefined;
 	// A runner kind such as web/exa (`search`, api `web-search`) has no chat transport:
 	// mapOptionsForApi throws on its api at the session's next turn.
@@ -2030,11 +2031,12 @@ export function sessionModelDiscoveryProviders(
 	modelRegistry: ModelRegistry,
 	selectors: readonly string[],
 	disabledProviders: ReadonlySet<string>,
+	sessionId?: string,
 ): Set<string> {
 	const providers = new Set<string>();
 	for (const selector of selectors) {
-		const parsed = parseSessionModelSelector(modelRegistry, selector);
-		const provider = parsed && modelRegistry.getDiscoveryProviderId(parsed.provider);
+		const parsed = parseSessionModelSelector(modelRegistry, selector, sessionId);
+		const provider = parsed && modelRegistry.getDiscoveryProviderId(parsed.provider, sessionId);
 		if (provider && !disabledProviders.has(provider)) providers.add(provider);
 	}
 	return providers;
@@ -2449,6 +2451,7 @@ export interface ResolveCliModelResult {
 
 /** Inputs accepted by {@link resolveCliModel}. */
 interface CliModelOptions {
+	sessionId?: string;
 	cliProvider?: string;
 	cliModel?: string;
 	modelRegistry: CliModelRegistry;
@@ -2496,19 +2499,31 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	// Any miss, ambiguity, or non-exact selector falls through to the full path.
 	let available = preferredModels;
 	if (modelRegistry.getProviderModels) {
-		const fastResult = tryResolveExplicitProviderCliModel(cliProvider, cliModel, modelRegistry, disabled);
+		const fastResult = tryResolveExplicitProviderCliModel(
+			cliProvider,
+			cliModel,
+			modelRegistry,
+			disabled,
+			options.sessionId,
+		);
 		if (fastResult) return fastResult;
 
 		const alias = cliModel.trim();
 		const role = !cliProvider && alias !== DEFAULT_MODEL_ROLE_ALIAS && getModelRoleAlias(alias, settings);
 		const pattern = role && settings?.getModelRole(role)?.trim();
 		if (pattern && !/[,*?[\]]/.test(pattern) && modelRoleAliasPrefixLength(pattern) === undefined) {
-			const target = tryResolveExplicitProviderCliModel(undefined, pattern, modelRegistry, disabled)?.model;
+			const target = tryResolveExplicitProviderCliModel(
+				undefined,
+				pattern,
+				modelRegistry,
+				disabled,
+				options.sessionId,
+			)?.model;
 			if (target) {
 				// An authenticated flat id named "@role" or "pi/role" beats the
 				// role. Resolve in the preferred pool first, preserving that rule,
 				// role metadata, routing and model-specific thinking normalization.
-				available ??= modelRegistry.getAvailable();
+				available ??= modelRegistry.getAvailable(undefined, options.sessionId);
 				const enabled = disabled.size ? available.filter(model => !disabled.has(model.provider)) : available;
 				const result = resolveCliModelInScope({ ...options, cliModel }, { all: enabled, available: enabled });
 				if (result.model) return result;
@@ -2518,8 +2533,8 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 
 	const scoped = { ...options, cliModel };
 	const scope: CliModelScope = {
-		all: modelRegistry.getAll(),
-		available: available ?? modelRegistry.getAvailable(),
+		all: modelRegistry.getAll(undefined, options.sessionId),
+		available: available ?? modelRegistry.getAvailable(undefined, options.sessionId),
 	};
 	if (disabled.size === 0) return resolveCliModelInScope(scoped, scope);
 
@@ -2674,6 +2689,7 @@ export function tryResolveExplicitProviderCliModel(
 	cliModel: string,
 	modelRegistry: CliModelRegistry,
 	disabled: ReadonlySet<string>,
+	sessionId?: string,
 ): ResolveCliModelResult | undefined {
 	const getProviderModels = modelRegistry.getProviderModels;
 	if (!getProviderModels) return undefined;
@@ -2683,7 +2699,9 @@ export function tryResolveExplicitProviderCliModel(
 	if (cliProvider) {
 		const rawProvider = cliProvider.trim();
 		if (!rawProvider) return undefined;
-		const providerModels = getProviderModels.call(modelRegistry, rawProvider).filter(m => modelKind(m) === "chat");
+		const providerModels = getProviderModels
+			.call(modelRegistry, rawProvider, "chat", sessionId)
+			.filter(m => modelKind(m) === "chat");
 		if (providerModels.length === 0) return undefined;
 		const canonicalProvider = providerModels[0].provider;
 		if (disabled.has(canonicalProvider)) {
@@ -2718,7 +2736,9 @@ export function tryResolveExplicitProviderCliModel(
 	const maybeModelId = trimmedModel.substring(slashIndex + 1).trim();
 	if (!maybeProvider || !maybeModelId) return undefined;
 
-	const providerModels = getProviderModels.call(modelRegistry, maybeProvider).filter(m => modelKind(m) === "chat");
+	const providerModels = getProviderModels
+		.call(modelRegistry, maybeProvider, "chat", sessionId)
+		.filter(m => modelKind(m) === "chat");
 	if (providerModels.length === 0) return undefined;
 
 	const exact = resolveProviderModelReference(maybeProvider, maybeModelId, providerModels);

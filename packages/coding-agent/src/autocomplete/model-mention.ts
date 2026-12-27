@@ -42,7 +42,7 @@ export type ModelMentionCandidateSource = ((query: string) => ReadonlyArray<Mode
 /** Model catalog that can retry provider discovery which failed earlier in the session. */
 export interface DiscoveryRetryRegistry extends ModelBrowserRegistry {
 	/** Start a due discovery retry; returns the pass to wait for, or `undefined` when none is due. */
-	retryUnavailableDiscovery(): Promise<void> | undefined;
+	retryUnavailableDiscovery(sessionId?: string): Promise<void> | undefined;
 }
 
 /** Whether an autocomplete prefix belongs to a model mention. */
@@ -166,6 +166,7 @@ export function applyModelMentionCompletion(
  * scope and its prepared ranker are reused across queries until their inputs change.
  */
 export function createModelMentionSource(host: {
+	sessionId?: () => string;
 	source: ModelBrowserSource;
 	registry: DiscoveryRetryRegistry;
 	scopedModels: () => ReadonlyArray<Model>;
@@ -173,7 +174,7 @@ export function createModelMentionSource(host: {
 	let ranker: ModelItemRanker | undefined;
 	let rankerProviderOrder: readonly string[] | undefined;
 	const rank = (query: string): ReadonlyArray<ModelBrowserItem> => {
-		const scope = buildSessionModelScope(host.source, host.registry, host.scopedModels());
+		const scope = buildSessionModelScope(host.source, host.registry, host.scopedModels(), host.sessionId?.());
 		if (!query.trim()) return scope.items;
 		const providerOrder = host.source.modelProviderOrder;
 		if (ranker?.items !== scope.items || rankerProviderOrder !== providerOrder) {
@@ -189,14 +190,17 @@ export function createModelMentionSource(host: {
 	let availableModels: readonly Model[] | undefined;
 	let availableIds: ReadonlySet<string> = new Set();
 	const availableModelIds = (): ReadonlySet<string> => {
-		const models = host.registry.getAvailable();
+		const models = host.registry.getAvailable(undefined, host.sessionId?.());
 		if (!sameModels(availableModels, models)) {
 			availableModels = models;
 			availableIds = new Set(models.map(model => `${model.provider}/${model.id}`));
 		}
 		return availableIds;
 	};
-	return Object.assign(rank, { availableModelIds, retryDiscovery: () => host.registry.retryUnavailableDiscovery() });
+	return Object.assign(rank, {
+		availableModelIds,
+		retryDiscovery: () => host.registry.retryUnavailableDiscovery(host.sessionId?.()),
+	});
 }
 
 function sameModels(previous: readonly Model[] | undefined, next: readonly Model[]): boolean {

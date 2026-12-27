@@ -3818,13 +3818,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					modelRegistry,
 					sessionModelStrings.slice(0, sessionRetryLimit),
 					disabledProviderIds(settings),
+					providerSessionId,
 				);
 				if (candidateProviders.size > 0) {
 					// This skips the static reload and all-other-runtime restore
 					// performed by `refreshProvider`, so unrelated runtime providers
 					// continue independently.
 					await logger.time("restoreSessionModelDiscoveryFallback", () =>
-						modelRegistry.refreshDiscoverableProviders(candidateProviders, "online-if-uncached"),
+						modelRegistry.refreshDiscoverableProviders(
+							candidateProviders,
+							"online-if-uncached",
+							providerSessionId,
+						),
 					);
 					restoreSessionModel();
 				}
@@ -3865,6 +3870,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return false;
 					const resolved = resolveCliModel({
+						sessionId: providerSessionId,
 						cliModel: trimmedSelector,
 						modelRegistry,
 						settings,
@@ -3883,15 +3889,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					return resolved.model !== undefined && !disabledProviders.has(resolved.model.provider);
 				}),
 			);
-			if (!runtimeResolved && modelRegistry.getDiscoverableProviders().length > 0) {
+			if (!runtimeResolved && modelRegistry.getDiscoverableProviders(providerSessionId).length > 0) {
 				await logger.time("resolveModelDiscoveryFallbackNonRuntime", () =>
-					modelRegistry.refresh("online-if-uncached"),
+					modelRegistry.refresh("online-if-uncached", { sessionId: providerSessionId }),
 				);
 			}
 			const allEnabledModels =
 				disabledProviders.size === 0
-					? modelRegistry.getAll()
-					: modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider));
+					? modelRegistry.getAll(undefined, providerSessionId)
+					: modelRegistry
+							.getAll(undefined, providerSessionId)
+							.filter(candidate => !disabledProviders.has(candidate.provider));
 			availableModels = modelRegistry.getAvailable(undefined, providerSessionId);
 			if (disabledProviders.size > 0) {
 				availableModels = availableModels.filter(candidate => !disabledProviders.has(candidate.provider));
@@ -3901,6 +3909,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return [];
 					const resolved = resolveCliModel({
+						sessionId: providerSessionId,
 						cliModel: trimmedSelector,
 						modelRegistry,
 						settings,
@@ -3941,7 +3950,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const parsedOriginal = parseModelString(originalSelector, {
 							allowMaxSuffix: true,
 							allowAutoAlias: true,
-							isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
+							isLiteralModelId: (provider, id) =>
+								modelRegistry.find(provider, id, providerSessionId) !== undefined,
 						});
 						const retryFallback: InitialRetryFallbackState = {
 							role: chainKey,
@@ -4243,18 +4253,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const parsedOriginal = parseModelString(originalSelector, {
 					allowMaxSuffix: true,
 					allowAutoAlias: true,
-					isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
+					isLiteralModelId: (provider, id) => modelRegistry.find(provider, id, providerSessionId) !== undefined,
 				});
 				// A provider-qualified selector resolves within its provider's
 				// catalog; only bare/alias selectors need the full catalog.
 				const originalModel = parsedOriginal
-					? (modelRegistry.find(parsedOriginal.provider, parsedOriginal.id) ??
+					? (modelRegistry.find(parsedOriginal.provider, parsedOriginal.id, providerSessionId) ??
 						parseModelPattern(
 							originalSelector,
-							modelRegistry.getProviderModels(parsedOriginal.provider),
+							modelRegistry.getProviderModels(parsedOriginal.provider, undefined, providerSessionId),
 							modelMatchPreferences,
 						).model)
-					: parseModelPattern(originalSelector, modelRegistry.getAll(), modelMatchPreferences).model;
+					: parseModelPattern(
+							originalSelector,
+							modelRegistry.getAll(undefined, providerSessionId),
+							modelMatchPreferences,
+						).model;
 				const chainKey = resolveRetryFallbackChainKey(fallbackContext, originalSelector, originalModel, "default");
 				if (!chainKey) return false;
 				const retryFallback: InitialRetryFallbackState = {
@@ -4280,7 +4294,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (!resolved.model && !scopedByEnabledModels && !disabledProviders?.includes(candidate.provider)) {
 						resolved = parseModelPattern(
 							candidate.raw,
-							modelRegistry.getProviderModels(candidate.provider),
+							modelRegistry.getProviderModels(candidate.provider, undefined, providerSessionId),
 							modelMatchPreferences,
 						);
 					}
@@ -4320,9 +4334,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (
 					!hasExplicitModel &&
 					(defaultRoleConfigured || !pick) &&
-					modelRegistry.getDiscoverableProviders().length > 0
+					modelRegistry.getDiscoverableProviders(providerSessionId).length > 0
 				) {
-					await logger.time("resolveModelDiscoveryFallback", () => modelRegistry.refresh("online-if-uncached"));
+					await logger.time("resolveModelDiscoveryFallback", () =>
+						modelRegistry.refresh("online-if-uncached", { sessionId: providerSessionId }),
+					);
 					if (!(await tryResolveDefaultRole()) && !model) {
 						fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
 						pick = pickDefaultAvailableModel(fallbackCandidates.filter(hasModelAuth), provider =>
@@ -4340,10 +4356,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// the catalog lacks apart from one without credentials or scope.
 					const configuredDefault = settings.getModelRole("default");
 					if (configuredDefault && !hasExplicitModel) {
-						const inCatalog = resolveModelRoleValue(configuredDefault, modelRegistry.getAll(), {
-							settings,
-							matchPreferences: modelMatchPreferences,
-						}).model;
+						const inCatalog = resolveModelRoleValue(
+							configuredDefault,
+							modelRegistry.getAll(undefined, providerSessionId),
+							{
+								settings,
+								matchPreferences: modelMatchPreferences,
+							},
+						).model;
 						const defaultReason = inCatalog
 							? `Default model ${configuredDefault} is unavailable (no credentials, or not in enabledModels)`
 							: `Default model ${configuredDefault} not found`;
@@ -4996,7 +5016,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const initialPrimarySelector =
 			initialRetryFallback && parseRetryFallbackSelector(initialRetryFallback.originalSelector, modelRegistry);
 		const initialFallbackPrimary =
-			initialPrimarySelector && modelRegistry.find(initialPrimarySelector.provider, initialPrimarySelector.id);
+			initialPrimarySelector &&
+			modelRegistry.find(initialPrimarySelector.provider, initialPrimarySelector.id, providerSessionId);
 		const selectModelInstructions = (active: Model | undefined): readonly ModelInstruction[] =>
 			resolveModelInstructions(
 				modelInstructions,

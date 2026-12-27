@@ -362,8 +362,12 @@ export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 		return this.#remote.call("refreshProvider", providerId, strategy, options);
 	}
 
-	refreshDiscoverableProviders(providerIds: string[], strategy: ModelRefreshStrategy): Promise<void> {
-		return this.#remote.call("refreshDiscoverableProviders", providerIds, strategy);
+	refreshDiscoverableProviders(
+		providerIds: string[],
+		strategy: ModelRefreshStrategy,
+		sessionId?: string,
+	): Promise<void> {
+		return this.#remote.call("refreshDiscoverableProviders", providerIds, strategy, sessionId);
 	}
 
 	refreshRuntimeProviders(strategy: ModelRefreshStrategy): Promise<void> {
@@ -390,8 +394,8 @@ export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 		return this.#remote.call("awaitBackgroundRefresh");
 	}
 
-	refreshIfStale(): Promise<boolean> {
-		return this.#remote.call("refreshIfStale");
+	refreshIfStale(sessionId?: string): Promise<boolean> {
+		return this.#remote.call("refreshIfStale", sessionId);
 	}
 
 	awaitInitialBackgroundRefresh(signal?: AbortSignal): Promise<void> {

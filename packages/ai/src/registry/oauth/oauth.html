@@ -328,13 +328,19 @@
 			if (serverState.ok) {
 				const closeButton = document.querySelector(".btn");
 				app.classList.add("success", "countdown");
-				title.textContent = "Authentication successful";
-				message.textContent = "You have successfully logged in.";
+				if (serverState.receivedOnly) {
+					document.querySelector(".status-success").textContent = "Received";
+					title.textContent = "Authorization received";
+					message.textContent = "Return to Oh My Pi to finish signing in.";
+				} else {
+					title.textContent = "Authentication successful";
+					message.textContent = "You have successfully logged in.";
+				}
 				window.close();
 				setTimeout(() => {
 					app.classList.remove("countdown");
 					closeButton.remove();
-					message.innerHTML = "You have successfully logged in.<br>Please close this tab manually.";
+					message.append(document.createElement("br"), "Please close this tab manually.");
 				}, 300);
 			} else if (serverState.canceled) {
 				app.classList.add("canceled");

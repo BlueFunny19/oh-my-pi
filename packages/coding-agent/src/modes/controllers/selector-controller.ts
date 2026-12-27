@@ -1514,6 +1514,7 @@ export class SelectorController {
 					callbacks,
 					options: {
 						initialProviderId: hubOptions.initialProviderId,
+						sessionId: this.ctx.session.sessionId,
 						currentSelector: () => {
 							const model = this.ctx.session.model;
 							return model ? `${model.provider}/${model.id}` : undefined;

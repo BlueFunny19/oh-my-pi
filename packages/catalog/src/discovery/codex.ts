@@ -321,7 +321,8 @@ interface ParsedCodexModelEntry {
 	serviceTiers: string[] | undefined;
 }
 
-function parseCodexModelEntry(entry: unknown): ParsedCodexModelEntry | null {
+/** Parse shared model metadata before the Codex and ChatGPT catalogs apply their separate routing rules. */
+export function parseCodexModelEntry(entry: unknown): ParsedCodexModelEntry | null {
 	const parsedEntry = codexModelEntrySchema(entry);
 	if (parsedEntry instanceof type.errors) {
 		return null;

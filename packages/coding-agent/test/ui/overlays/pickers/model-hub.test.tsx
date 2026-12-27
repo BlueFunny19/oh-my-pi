@@ -72,7 +72,9 @@ const registry: ModelHubRegistry = {
 function makeHub(hubSource: ModelHubSource, items: Model[], callbacks: Partial<ModelHubCallbacks> = {}) {
 	const hub = new ModelHubState(
 		hubSource,
-		registry,
+		// A scoped picker intersects its entries with the signed-in providers.
+		// Include the fixture's image runner even when it has no chat models.
+		{ ...registry, getAvailable: () => items, getAll: () => items },
 		items.map(model => ({ model })),
 		{ onAssign: () => true, onUnassign: () => {}, onCancel: () => {}, ...callbacks },
 	);

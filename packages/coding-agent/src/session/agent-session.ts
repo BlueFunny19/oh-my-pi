@@ -3088,6 +3088,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}),
 		});
 		this.#modelMentions = new ModelMentionRegistry({
+			sessionId: () => this.sessionId,
 			sessionManager: this.sessionManager,
 			modelRegistry: this.#modelRegistry,
 			scopedModels: () => this.scopedModels.map(s => s.model),
@@ -6067,7 +6068,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: AssistantMessage,
 	): CustomMessage<InterruptedThinkingDetails> | undefined {
 		if (message.stopReason !== "aborted" || !isUserInterruptAbort(message)) return undefined;
-		const reader = this.agent.state.model ?? this.#modelRegistry.find(message.provider, message.model);
+		const reader =
+			this.agent.state.model ?? this.#modelRegistry.find(message.provider, message.model, this.sessionId);
 		if (!reader || !readerIncludesThinking(reader)) return undefined;
 		const demoted = demoteInterruptedThinking(message);
 		if (!demoted || demoted.reasoning.length < INTERRUPTED_THINKING_MIN_CHARS) return undefined;
@@ -7994,6 +7996,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = this.#modelRegistry.find(
 			reply.provider,
 			fallback?.type === "fallback" ? fallback.from.model : reply.model,
+			this.sessionId,
 		);
 		if (!model) return undefined;
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
@@ -8070,7 +8073,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const [provider = "", modelId = ""] = modelKey.split("\u0000");
 		const observed = this.#branchPromptCacheScanned().byModel.get(cacheModelKey(provider, modelId));
 		if (!observed || observed.compacted || observed.refreshMissed) return false;
-		const model = this.#modelRegistry.find(provider, modelId);
+		const model = this.#modelRegistry.find(provider, modelId, this.sessionId);
 		if (!model) return false;
 		if (isPromptCachePersistent(model)) return true;
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
@@ -8160,7 +8163,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#promptCachePersistentFor(modelKey: string): boolean {
 		const [provider = "", modelId = ""] = modelKey.split("\u0000");
-		const model = this.#modelRegistry.find(provider, modelId);
+		const model = this.#modelRegistry.find(provider, modelId, this.sessionId);
 		return model !== undefined && isPromptCachePersistent(model);
 	}
 
@@ -17059,7 +17062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#modelRegistry.reapplyModelPolicies();
 			const currentModel = this.model;
 			if (!currentModel || this.#isDisposed) return;
-			const found = this.#modelRegistry.find(currentModel.provider, currentModel.id);
+			const found = this.#modelRegistry.find(currentModel.provider, currentModel.id, this.sessionId);
 			const updated =
 				found && this.#modelRegistry.fitContextWindow(withUpstreamPinOf(found, currentModel), this.settings);
 			// Compare against the window bound before the refit so dependent state
@@ -18793,9 +18796,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#modelRegistry,
 			selectors,
 			disabledProviderIds(this.settings),
+			this.agent.sessionId,
 		);
 		if (providers.size === 0) return undefined;
-		await this.#modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached");
+		await this.#modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached", this.agent.sessionId);
 		return resolve();
 	}
 
@@ -19777,7 +19781,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Models whose live `/usage` reports map to a quantitative provider scope. */
 	getUsageReportingModelSelectors(reports: readonly UsageReport[]): string[] {
 		const modelsByProvider = new Map<string, Model[]>();
-		for (const model of this.#modelRegistry.getAvailable()) {
+		for (const model of this.#modelRegistry.getAvailable(undefined, this.sessionId)) {
 			const models = modelsByProvider.get(model.provider) ?? [];
 			models.push(model);
 			modelsByProvider.set(model.provider, models);
@@ -20763,7 +20767,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #rebindDiscoveredModel(current: Model): Promise<void> {
-		const found = this.#modelRegistry.find(current.provider, current.id);
+		const found = this.#modelRegistry.find(current.provider, current.id, this.sessionId);
 		const speedsChanged =
 			current.provider === "stencil" &&
 			(["priority", "ultrafast"] as const).some(

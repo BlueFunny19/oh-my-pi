@@ -48,6 +48,7 @@ const MAX_MODEL_ITEMS = 25;
 const MAX_EFFORT_CANDIDATE_MODELS = 3;
 
 export interface ModelsMentionHost {
+	readonly sessionId?: () => string;
 	readonly source: ModelBrowserSource;
 	readonly registry: DiscoveryRetryRegistry;
 	readonly scopedModels: () => ReadonlyArray<Model>;
@@ -206,7 +207,12 @@ export class ModelsMentionSource implements MentionSource {
 	}
 
 	#scope(): SessionModelScope {
-		return buildSessionModelScope(this.#host.source, this.#host.registry, this.#host.scopedModels());
+		return buildSessionModelScope(
+			this.#host.source,
+			this.#host.registry,
+			this.#host.scopedModels(),
+			this.#host.sessionId?.(),
+		);
 	}
 
 	#getRanker(scope: SessionModelScope): ModelItemRanker {
@@ -224,7 +230,7 @@ export class ModelsMentionSource implements MentionSource {
 	}
 
 	#availableIds(): ReadonlySet<string> {
-		const models = this.#host.registry.getAvailable();
+		const models = this.#host.registry.getAvailable(undefined, this.#host.sessionId?.());
 		if (
 			this.#availableCache &&
 			this.#availableCache.models.length === models.length &&
@@ -388,7 +394,7 @@ export class ModelsMentionSource implements MentionSource {
 		signal: AbortSignal,
 		_onPartial: (result: MentionSourceResult) => void,
 	): Promise<MentionSourceResult | null> {
-		const pending = this.#host.registry.retryUnavailableDiscovery();
+		const pending = this.#host.registry.retryUnavailableDiscovery(this.#host.sessionId?.());
 		if (!pending) return null;
 		await untilAborted(signal, pending);
 		if (signal.aborted) return null;

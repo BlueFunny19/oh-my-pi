@@ -5,7 +5,7 @@
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -158,7 +158,7 @@ export interface ModelBrowserRegistry {
 	readonly catalogRevision?: object;
 	getError(): unknown;
 	getAvailable(kind?: ModelKind | "all", sessionId?: string): Model[];
-	getAll(kind?: ModelKind | "all"): Model[];
+	getAll(kind?: ModelKind | "all", sessionId?: string): Model[];
 }
 
 /** Resolved role assignment as displayed by the browser and the hub. */
@@ -335,7 +335,16 @@ export function availableScopedModels<T>(
 	// Availability is provider-scoped. Explicit models can be discovery results
 	// or routed variants not present in the registry's current catalog snapshot.
 	const providers = new Set(available.map(model => model.provider));
-	return scoped.filter(entry => providers.has(modelOf(entry).provider));
+	return scoped.filter(entry => {
+		const model = modelOf(entry);
+		if (!providers.has(model.provider)) return false;
+		// A scope may outlive an account switch. A new registration can offer a
+		// different set of slugs on the same provider.
+		if (authPolicyFor(model.provider)?.registrationModels) {
+			return available.some(candidate => modelsAreEqual(candidate, model));
+		}
+		return true;
+	});
 }
 
 /**
@@ -604,7 +613,7 @@ function readScopeInputs(
 	let error = loadError ? String(loadError) : undefined;
 	// The whole catalog first: composing it once lets the available models filter it
 	// rather than compose their own providers' slice of it first.
-	const allModels = registry.getAll("all");
+	const allModels = registry.getAll("all", sessionId);
 	let roleModels: ReadonlyArray<Model>;
 	try {
 		roleModels = registry.getAvailable("all", sessionId);

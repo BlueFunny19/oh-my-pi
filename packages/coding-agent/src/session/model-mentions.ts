@@ -1,5 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { availableScopedModels } from "../modes/view-model/overlays/model-browser";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
@@ -62,6 +63,7 @@ export type ResolvedModelMention = Omit<ModelMention, "agent">;
 
 /** Session capabilities needed to authorize and persist model mentions. */
 export interface ModelMentionHost {
+	sessionId?(): string;
 	sessionManager: SessionManager;
 	modelRegistry: ModelRegistry;
 	scopedModels(): ReadonlyArray<Model>;
@@ -108,7 +110,9 @@ export class ModelMentionRegistry {
 	 */
 	resolve(selector: string): ResolvedModelMention | undefined {
 		const scoped = this.#host.scopedModels();
-		const models = scoped.length > 0 ? scoped : this.#host.modelRegistry.getAvailable();
+		const sessionId = this.#host.sessionId?.();
+		const available = this.#host.modelRegistry.getAvailable(scoped.length ? "all" : "chat", sessionId);
+		const models = scoped.length > 0 ? availableScopedModels(scoped, available, entry => entry) : available;
 		const named = (id: string) => models.find(model => formatModelString(model) === id);
 		const { base, thinkingLevel, speed } = splitModelMentionModifiers(selector, id => named(id) !== undefined);
 		const model = named(base);
@@ -125,8 +129,7 @@ export class ModelMentionRegistry {
 		const isOtherModel = (id: string) =>
 			id !== base &&
 			(named(id) !== undefined ||
-				(scoped.length > 0 &&
-					this.#host.modelRegistry.getAvailable().some(candidate => formatModelString(candidate) === id)));
+				(scoped.length > 0 && available.some(candidate => formatModelString(candidate) === id)));
 		if (isOtherModel(canonical) || isOtherModel(dispatch)) return undefined;
 		return {
 			selector: canonical,

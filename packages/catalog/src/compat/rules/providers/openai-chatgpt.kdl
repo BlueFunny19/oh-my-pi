@@ -10,8 +10,9 @@ provider "openai-chatgpt" {
 		omit-max-output-tokens #true
 	}
 
-	// Override the more-specific OpenAI lineage rule granting hosted image tools.
-	models "gpt-6.2-sol" {
+	// Every account's live roster shares the seed's restrictions, including
+	// models for which the OpenAI lineage normally enables hosted images.
+	models "*" priority=10 {
 		hosted-image #false
 		image-model #false
 	}

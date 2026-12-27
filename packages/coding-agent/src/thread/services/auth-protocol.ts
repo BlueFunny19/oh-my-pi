@@ -432,7 +432,10 @@ export type ModelRegistryProtocol = {
 		[providerId: string, strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions],
 		void
 	>;
-	refreshDiscoverableProviders: RpcMethod<[providerIds: string[], strategy: ModelRefreshStrategy], void>;
+	refreshDiscoverableProviders: RpcMethod<
+		[providerIds: string[], strategy: ModelRefreshStrategy, sessionId?: string],
+		void
+	>;
 	refreshRuntimeProviders: RpcMethod<[strategy: ModelRefreshStrategy], void>;
 	hydrateCredentialScopedModelCaches: RpcMethod<[providers?: readonly string[]], void>;
 	reapplyModelPolicies: RpcMethod<[], void>;
@@ -440,7 +443,7 @@ export type ModelRegistryProtocol = {
 	/** Sync. */
 	isBackgroundRefreshPending: RpcMethod<[], boolean>;
 	awaitBackgroundRefresh: RpcMethod<[], void>;
-	refreshIfStale: RpcMethod<[], boolean>;
+	refreshIfStale: RpcMethod<[sessionId?: string], boolean>;
 	awaitInitialBackgroundRefresh: RpcMethod<[signal?: AbortSignal], void>;
 };
 

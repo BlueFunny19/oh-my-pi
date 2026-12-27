@@ -138,7 +138,7 @@ const DISCOVERY_DOTS: Readonly<Record<string, TspPickerScope["dot"]>> = {
 /** Discovery state as a scope dot: refreshing, ok, cached/empty, unavailable, signed out. */
 function providerDot(hub: ModelHubState, providerId: string): TspPickerScope["dot"] {
 	if (hub.isRefreshing(providerId)) return "pending";
-	const status = hub.registry.getProviderDiscoveryState(providerId)?.status;
+	const status = hub.registry.getProviderDiscoveryState(providerId, hub.sessionId)?.status;
 	return status && Object.hasOwn(DISCOVERY_DOTS, status) ? DISCOVERY_DOTS[status] : undefined;
 }
 

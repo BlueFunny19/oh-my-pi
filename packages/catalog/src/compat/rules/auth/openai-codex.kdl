@@ -1,5 +1,5 @@
 auth "openai-codex" {
-	name "ChatGPT Plus/Pro (Codex Subscription)"
+	name "OpenAI Codex (ChatGPT subscription)"
 	connected-name "OpenAI Codex"
 	org-scoped-identity #true
 	login "oauth-code" {

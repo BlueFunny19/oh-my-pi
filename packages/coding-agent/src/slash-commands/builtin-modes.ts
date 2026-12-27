@@ -79,6 +79,7 @@ function resolveSessionModelSelector(
 	const scoped = session.scopedModels.map(entry => entry.model);
 	return resolveCliModel({
 		cliModel: modelMentionSelector(selector),
+		sessionId: session.sessionId,
 		modelRegistry: session.modelRegistry,
 		availableModels: scoped.length > 0 ? scoped : undefined,
 		settings,
@@ -91,7 +92,9 @@ type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
 
 /** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
 function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
-	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () => session.modelRegistry.getAll());
+	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () =>
+		session.modelRegistry.getAll(undefined, session.sessionId),
+	);
 	return { ...resolveSessionModelSelector(base, session, settings), speed };
 }
 

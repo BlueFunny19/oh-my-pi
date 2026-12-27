@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { loginOpenAIChatGPT, signOutOpenAIChatGPT } from "../../../src/registry/oauth/openai-chatgpt";
 import { saveChatGPTRegistration } from "../../../src/registry/oauth/openai-chatgpt-state";
 import type { OAuthAuthInfo, OAuthController, OAuthCredentials } from "../../../src/registry/oauth/types";
@@ -98,6 +99,17 @@ async function sendCallback(
 	return fetch(callback);
 }
 
+async function callbackPage(response: Response): Promise<unknown> {
+	expect(response.headers.get("content-type")).toContain("text/html");
+	expect(response.headers.get("cache-control")).toBe("no-store");
+	expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+	const html = await response.text();
+	expect(html).not.toContain(CLIENT_ID);
+	expect(html).not.toContain("client_id");
+	const { document } = parseHTML(html);
+	return JSON.parse(document.getElementById("server-state")?.textContent ?? "");
+}
+
 function statePath(): string {
 	return `${tempDir.path()}/openai-chatgpt-state.json`;
 }
@@ -158,9 +170,7 @@ describe("ChatGPT OAuth login", () => {
 		expect(redirect.origin).toBe(new URL(authorization.launchUrl!).origin);
 		const response = await sendCallback(authorization);
 		expect(response.status).toBe(200);
-		expect(response.headers.get("cache-control")).toBe("no-store");
-		expect(response.headers.get("referrer-policy")).toBe("no-referrer");
-		expect(await response.text()).not.toContain("client_id");
+		expect(await callbackPage(response)).toEqual({ ok: true, receivedOnly: true });
 		await expect(attempt.login).resolves.toMatchObject({
 			access: "access",
 			refresh: "refresh",
@@ -303,8 +313,11 @@ describe("ChatGPT OAuth login", () => {
 		const attempt = beginLogin(fx, { signal: cancellation.signal });
 		const authorization = await attempt.authorization();
 		const redirect = new URL(new URL(authorization.url).searchParams.get("redirect_uri")!);
-		for (const query of ["?code=forged", "?state=wrong&code=forged"])
-			expect((await fetch(`${redirect}${query}`)).status).toBe(400);
+		for (const query of ["?code=forged", "?state=wrong&code=forged"]) {
+			const response = await fetch(`${redirect}${query}`);
+			expect(response.status).toBe(400);
+			expect(await callbackPage(response)).toMatchObject({ ok: false });
+		}
 		cancellation.abort();
 		await expect(attempt.login).rejects.toMatchObject({ name: "LoginCancelledError" });
 		await expect(fetch(redirect)).rejects.toBeInstanceOf(Error);
@@ -322,7 +335,13 @@ describe("ChatGPT OAuth login", () => {
 			const fx = await oauthFixture();
 			const attempt = beginLogin(fx);
 			const authorization = await attempt.authorization();
-			expect((await sendCallback(authorization, fields)).status).toBe(400);
+			const response = await sendCallback(authorization, fields);
+			expect(response.status).toBe(400);
+			const page = await callbackPage(response);
+			expect(page).toMatchObject({ ok: false });
+			expect(page).toHaveProperty("error");
+			if (fields.error === "access_denied") expect(page).toMatchObject({ canceled: true });
+			else expect(page).not.toHaveProperty("canceled");
 			await expect(attempt.login).rejects.toBeInstanceOf(Error);
 			expect(fx.requests).toEqual([]);
 		}

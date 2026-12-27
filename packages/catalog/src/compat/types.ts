@@ -643,6 +643,10 @@ export interface CompiledAuthProvider {
 	noKeyFallback?: boolean;
 	/** Fixed Responses destination for a direct-use OAuth bearer; redirects are forbidden. */
 	responsesBearerBaseUrl?: string;
+	/** Allow the selected registration to list models at the fixed Responses origin. */
+	registrationModels?: boolean;
+	/** Account and permission failures a token refresh cannot repair. */
+	registrationTerminalErrors?: string[];
 	/** Do not rotate between credentials after a request failure. */
 	noRotation?: boolean;
 	/** Remove credential rows rather than retaining disabled grants. */

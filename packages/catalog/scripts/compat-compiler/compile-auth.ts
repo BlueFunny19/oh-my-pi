@@ -800,6 +800,12 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 				leaf(child, []);
 				result.responsesBearerBaseUrl = singleString(child);
 				break;
+			case "registration-models":
+				result.registrationModels = singleBool(child);
+				break;
+			case "registration-terminal-errors":
+				result.registrationTerminalErrors = stringList(child);
+				break;
 			case "no-rotation":
 				result.noRotation = singleBool(child);
 				break;

@@ -19,8 +19,11 @@ export interface ModelHubSource extends ModelBrowserSource {
 /** Catalog capabilities the /models hub needs. */
 export interface ModelHubRegistry extends ModelBrowserRegistry {
 	readonly authStorage: { readonly keys: Pick<KeysApi, "source">; readonly credentials: Pick<CredentialsApi, "list"> };
-	getDiscoverableProviders(): string[];
-	getProviderDiscoveryState(provider: string):
+	getDiscoverableProviders(sessionId?: string): string[];
+	getProviderDiscoveryState(
+		provider: string,
+		sessionId?: string,
+	):
 		| {
 				optional: boolean;
 				status: "idle" | "ok" | "empty" | "cached" | "unavailable" | "unauthenticated";
@@ -28,14 +31,14 @@ export interface ModelHubRegistry extends ModelBrowserRegistry {
 				error?: string;
 		  }
 		| undefined;
-	find(provider: string, id: string): Model | undefined;
-	refreshIfStale(): Promise<boolean>;
+	find(provider: string, id: string, sessionId?: string): Model | undefined;
+	refreshIfStale(sessionId?: string): Promise<boolean>;
 	/** Follow discovered models as they land; returns the unsubscribe function. */
 	onCatalogLanded(listener: () => void): () => void;
 	refreshProvider(
 		provider: string,
 		strategy: "online",
-		options?: { refreshCommandCredentials?: boolean },
+		options?: { refreshCommandCredentials?: boolean; sessionId?: string },
 	): Promise<void>;
 }
 
@@ -106,6 +109,8 @@ export interface ModelHubCallbacks {
 export type CompactionPointChangeResult = { kind: "error"; message: string } | { kind: "confirm"; message: string };
 
 export interface ModelHubOptions {
+	/** Keep registration-specific model choices bound to the viewed session. */
+	sessionId?: string;
 	/** Preselect this provider's sidebar entry (e.g. when reopening after /login). */
 	initialProviderId?: string;
 	/** `provider/id` of the session's model, marked current in the native picker. */
