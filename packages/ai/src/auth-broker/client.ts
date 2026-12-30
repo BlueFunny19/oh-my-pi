@@ -15,6 +15,8 @@ import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
 	ClientUsageSummaryResponse,
+	CredentialAdoptRequest,
+	CredentialAdoptResponse,
 	CredentialBlockDeleteRequest,
 	CredentialBlockRequest,
 	CredentialBlockResponse,
@@ -38,6 +40,7 @@ import {
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
 	AUTH_BROKER_CLIENT_VERSION_HEADER,
 	AUTH_BROKER_VERSION_HEADER,
+	DEFAULT_ADOPT_TIMEOUT_MS,
 } from "./types";
 import { parseGenerationTag } from "./protocol";
 import {
@@ -47,6 +50,7 @@ import {
 	credentialBlocksDeleteResponseSchema,
 	credentialDisableResponseSchema,
 	credentialRefreshResponseSchema,
+	credentialAdoptResponseSchema,
 	credentialUploadResponseSchema,
 	disabledCredentialsResponseSchema,
 	healthzResponseSchema,
@@ -61,6 +65,7 @@ import {
 const RESPONSE_SCHEMAS = {
 	clientUsageReportResponseSchema,
 	clientUsageSummaryResponseSchema,
+	credentialAdoptResponseSchema,
 	credentialBlockResponseSchema,
 	credentialBlocksDeleteResponseSchema,
 	credentialDisableResponseSchema,
@@ -441,20 +446,51 @@ export class AuthBrokerClient {
 		}
 	}
 
+	#requireShareable(provider: string): void {
+		if (authPolicyFor(provider)?.deviceBound) {
+			throw new AuthBrokerError(`${provider} credentials must stay on this device`);
+		}
+	}
+
 	async uploadCredential(
 		provider: string,
 		credential: AuthCredential,
 		signal?: AbortSignal,
 	): Promise<CredentialUploadResponse> {
-		if (authPolicyFor(provider)?.deviceBound) {
-			throw new AuthBrokerError(`${provider} credentials must stay on this device`);
-		}
+		this.#requireShareable(provider);
 		const body: CredentialUploadRequest = { provider, credential };
 		return this.#request<CredentialUploadResponse>("POST", "/v1/credential", {
 			body,
 			schema: "credentialUploadResponseSchema",
 			signal,
 		});
+	}
+
+	/**
+	 * Hand a login over to the broker, which refreshes it before answering, so
+	 * this can take as long as {@link DEFAULT_ADOPT_TIMEOUT_MS}. A thrown error
+	 * leaves the outcome unknown; asking again with the same request is safe.
+	 * Throws without touching the login on brokers predating the route.
+	 */
+	async adoptCredential(request: CredentialAdoptRequest, signal?: AbortSignal): Promise<CredentialAdoptResponse> {
+		this.#requireShareable(request.provider);
+		try {
+			return await this.#request<CredentialAdoptResponse>("POST", "/v1/credential/adopt", {
+				body: request,
+				schema: "credentialAdoptResponseSchema",
+				signal,
+				timeoutMs: Math.max(this.#timeoutMs, DEFAULT_ADOPT_TIMEOUT_MS),
+			});
+		} catch (error) {
+			if (error instanceof AuthBrokerError && error.status === 404 && isBrokerNoRouteBody(error.body)) {
+				throw new AuthBrokerError("Auth broker is too old to take over logins; update it", {
+					status: error.status,
+					body: error.body,
+					cause: error,
+				});
+			}
+			throw error;
+		}
 	}
 
 	async upsertCredentialBlock(

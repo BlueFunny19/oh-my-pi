@@ -27,7 +27,7 @@ import {
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
 } from "../auth-storage";
-import { usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
+import { usageCreditFundingSchema, usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -40,6 +40,8 @@ import type {
 	CredentialDisableIfMatchesRequest,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
+	CredentialAdoptRequest,
+	CredentialAdoptResponse,
 	CredentialUploadRequest,
 	CredentialUploadResponse,
 	DisabledCredentialsResponse,
@@ -294,11 +296,23 @@ const usageResetCreditsSchema = type({
 	}).array(),
 });
 
+const usageCreditsSchema = type({
+	balance: "string | null",
+	unit: "'credits'",
+	"hasCredits?": "boolean",
+	"unlimited?": "boolean",
+	"overageLimitReached?": "boolean",
+	"spendCapReached?": "boolean",
+	"includedUsageAllowed?": "boolean",
+	funding: readEnumOrUnknown(usageCreditFundingSchema),
+});
+
 const arkUsageReportSchema = type({
 	provider: "string",
 	fetchedAt: "number",
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
+	"credits?": usageCreditsSchema,
 	"notes?": "string[]",
 	"metadata?": { "[string]": "unknown" },
 	"raw?": "unknown",
@@ -449,18 +463,38 @@ export const usageStaleResponseSchema: FluentType<UsageStaleResponse> = type({
 
 // ─── Upload ──────────────────────────────────────────────────────────────────
 
+const shareableProvider = type("string")
+	.atLeastLength(1)
+	.narrow(
+		(value, ctx) =>
+			!authPolicyFor(value)?.deviceBound ||
+			ctx.mustBe("a provider whose credentials can be shared with an auth broker"),
+	);
+
 export const credentialUploadRequestSchema: FluentType<CredentialUploadRequest> = type({
 	"+": "reject",
-	provider: type("string")
-		.atLeastLength(1)
-		.narrow(
-			(value, ctx) =>
-				!authPolicyFor(value)?.deviceBound ||
-				ctx.mustBe("a provider whose credentials can be shared with an auth broker"),
-		),
+	provider: shareableProvider,
 	credential: writableAuthCredentialSchema,
 });
 
 export const credentialUploadResponseSchema: FluentType<CredentialUploadResponse> = type({
 	entries: credentialSnapshotEntrySchema.array(),
+});
+
+// ─── Adopt ───────────────────────────────────────────────────────────────────
+
+export const credentialAdoptRequestSchema: FluentType<CredentialAdoptRequest> = type({
+	"+": "reject",
+	provider: shareableProvider,
+	credential: oauthCredentialSchema,
+	sourceLease: type({
+		"+": "reject",
+		credentialId: "number.integer",
+		owner: type("string").atLeastLength(1),
+	}),
+});
+
+export const credentialAdoptResponseSchema: FluentType<CredentialAdoptResponse> = type({
+	outcome: "'adopted' | 'held' | 'same-store' | 'rejected' | 'unserved' | 'failed'",
+	"reason?": "string",
 });

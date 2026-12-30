@@ -197,6 +197,11 @@ describe("logins an auth broker stores but does not serve", () => {
 
 			await expect(client.uploadCredential(provider, credential)).rejects.toThrow("must stay on this device");
 			expect((await request("/v1/credential", "POST", { provider, credential })).status).toBe(400);
+			const sourceLease = { credentialId: row.id, owner: "migrate" };
+			const adoption = { provider, credential, sourceLease };
+			await expect(client.adoptCredential(adoption)).rejects.toThrow("must stay on this device");
+			expect((await request("/v1/credential/adopt", "POST", adoption)).status).toBe(400);
+			expect((await brokerStorage.oauth.adopt(provider, credential, sourceLease)).outcome).toBe("unserved");
 			expect((await request(`/v1/credential/${row.id}/refresh`, "POST")).status).toBe(404);
 			expect((await request(`/v1/credential/${row.id}/disable`, "POST", { cause: "must not disable" })).status).toBe(
 				404,
