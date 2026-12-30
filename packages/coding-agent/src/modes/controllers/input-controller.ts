@@ -61,7 +61,7 @@ import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachmen
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
 import { addressPrefix, draftAddress, stripAddress } from "../../ui/composer/address";
-import { BACK_ACTION, CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
+import { BACK_ACTION, CANCEL_COMPACTION_ACTION, COPY_SELECTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -940,6 +940,15 @@ export class InputController {
 		}
 		if (act === BACK_ACTION) {
 			this.handleInterrupt({ confirmed: true });
+			return true;
+		}
+		if (act === COPY_SELECTION_ACTION) {
+			const selected = this.ctx.composer.copySelection();
+			if (!selected) return false;
+			void this.copyRichText(selected.richText, selected.images).then(
+				() => this.ctx.showStatus("Copied to clipboard", feedback.receipt),
+				() => this.ctx.showWarning("Failed to copy to clipboard"),
+			);
 			return true;
 		}
 		if (act === CANCEL_COMPACTION_ACTION) {

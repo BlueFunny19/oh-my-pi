@@ -5,10 +5,13 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
+import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { imageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { HtmlFormData, HtmlFormResult } from "../src/tools/html-form/data";
 import { parseHtmlForm } from "../src/tools/html-form/parse";
@@ -107,6 +110,71 @@ function inputHookRunner(hook: (text: string) => Promise<void> | void) {
 
 afterEach(() => {
 	vi.restoreAllMocks();
+});
+
+describe("composer right-click copy", () => {
+	it("copies a backwards selection once, without moving the caret or replacing the draft", () => {
+		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
+		const { editor } = wired();
+		const draft = "head中文\nlast end";
+		editor.setText(draft);
+		const term = createTestTerminal(() => ({ dock: editor.node }), {
+			columns: 40,
+			rows: 8,
+			theme: loadThemeSync("dark"),
+		});
+		try {
+			term.focus(editor.field);
+			term.render();
+			const screen = term.screen();
+			const row = screen.findIndex(line => line.includes("head中文"));
+			const col = screen[row]!.indexOf("head");
+			const right = { button: "right", row, col, mods: [] } as const;
+			term.mouse({ ...right, action: "press" });
+			expect(copy).not.toHaveBeenCalled();
+			term.mouse({ action: "press", button: "left", row: row + 1, col: col + 4, mods: [] });
+			term.mouse({ action: "release", button: "left", row, col: col + 4, mods: [] });
+			term.mouse({ ...right, action: "press", mods: ["shift"] });
+			term.mouse({ ...right, action: "press", row: 0 });
+			expect(copy).not.toHaveBeenCalled();
+			term.mouse({ ...right, action: "press" });
+			term.mouse({ ...right, action: "release" });
+			expect(copy.mock.calls.map(([text]) => text)).toEqual(["中文\nlast"]);
+			expect(editor.text()).toBe(draft);
+			expect(editor.cursor()).toBe(4);
+			expect(editor.field.fieldSelection?.range(editor.cursor())).toEqual({ from: 4, to: 11 });
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("copies a folded paste's contents and rich payload rather than its label", () => {
+		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
+		const { editor } = wired();
+		const content = "first\nsecond";
+		editor.setRichText(["see ", { type: "paste", n: 1, content }, " end"]);
+		const term = createTestTerminal(() => ({ dock: editor.node }), {
+			columns: 50,
+			rows: 6,
+			theme: loadThemeSync("dark"),
+		});
+		try {
+			term.focus(editor.field);
+			term.render();
+			const screen = term.screen();
+			const row = screen.findIndex(line => line.includes("see "));
+			const col = screen[row]!.indexOf("see ") + 5;
+			for (let i = 0; i < 2; i++) {
+				term.mouse({ action: "press", button: "left", row, col, mods: [] });
+				term.mouse({ action: "release", button: "left", row, col, mods: [] });
+			}
+			expect(copy).not.toHaveBeenCalled();
+			term.mouse({ action: "press", button: "right", row, col, mods: [] });
+			expect(copy).toHaveBeenCalledWith(content, expect.objectContaining({ richText: expect.any(String) }));
+		} finally {
+			term.dispose();
+		}
+	});
 });
 
 describe("InputController keybinding setup", () => {

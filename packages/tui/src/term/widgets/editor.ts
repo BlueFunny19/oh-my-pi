@@ -796,6 +796,15 @@ export const fieldWidget: Widget = {
 			return true;
 		}
 		if (mouse.action !== "press") return false;
+		if (mouse.button === "right" && mouse.mods.length === 0) {
+			const term = field.props.term;
+			if (!term?.copySelectionAction) return false;
+			const range = term.selection === undefined ? field.selection.range(field.cursor) : term.selection;
+			if (!range || range.from >= range.to) return false;
+			field.state.lastClick = null;
+			cx.emit({ type: "action", key: cx.keypath, act: term.copySelectionAction, mods: mouse.mods });
+			return true;
+		}
 		if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
 			if (!field.multiline) return false;
 			const painted = hit.field ?? lastPaintedField(node);

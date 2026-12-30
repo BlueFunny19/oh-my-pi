@@ -453,6 +453,8 @@ export type EditorTerm = {
 	readonly placeholder?: TspText | null;
 	/** The selection drawn instead of `anchor`…`cursor`, as `[from, to)` (Vim's inclusive visual modes). */
 	readonly selection?: { readonly from: number; readonly to: number } | null;
+	/** Action to send on a right press with a selection. The editor owns the clipboard representation. */
+	readonly copySelectionAction?: string;
 	/** Cells right of the wrap width an end-of-row caret may take (padding the chrome lends it). */
 	readonly caretOverflow?: number;
 	/** One cell (ANSI-styled) drawn in place of the end-of-row caret bar (push-to-talk's mic glyph). */

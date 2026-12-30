@@ -152,6 +152,8 @@ export const FOCUS_ACTION = "focus:";
 /** Action of the mode chips that lead back to the chat (a `/btw` note's, a tangent's): what the interrupt key does there. */
 export const BACK_ACTION = "composer.back";
 
+export const COPY_SELECTION_ACTION = "composer.copySelection";
+
 /** Action that cancels the pending compaction: Backspace at offset 0, or a click on Tern's context-meter mark. */
 export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
 
@@ -3157,6 +3159,7 @@ export class Composer {
 			const paddingX = this.#paddingX() ?? shape().paddingX;
 			return {
 				decor: termDecor(),
+				copySelectionAction: COPY_SELECTION_ACTION,
 				caret: terminal ? "none" : m === "insert" || m === "replace" ? "underline" : "block",
 				caretEnd: terminal
 					? "none"
